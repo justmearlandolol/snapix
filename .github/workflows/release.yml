@@ -71,7 +71,16 @@ jobs:
           for size in 16 24 32 48 64 128 256 512; do
             icon="assets/icons/hicolor/${size}x${size}/apps/com.justmearlandolol.snapix.png"
             test -f "${icon}"
-            file "${icon}" | grep -q "${size} x ${size}"
+            # No pipeline here: `file | grep -q` can kill `file` with SIGPIPE,
+            # which `set -o pipefail` would turn into a spurious failure.
+            description="$(file -b "${icon}")"
+            case "${description}" in
+              *"${size} x ${size}"*) ;;
+              *)
+                echo "::error title=icon-size::${icon} is not ${size}x${size}: ${description}"
+                exit 1
+                ;;
+            esac
           done
           bash -n scripts/install.sh
 
@@ -103,10 +112,16 @@ jobs:
           test -f "${STAGE}/icons/hicolor/16x16/apps/${APP_ID}.png"
           test -f "${STAGE}/icons/hicolor/256x256/apps/${APP_ID}.png"
           tar -czf "${ARCHIVE}" -C "${STAGE}" .
-          tar -tzf "${ARCHIVE}" | grep -q "icons/hicolor/256x256/apps/${APP_ID}.png"
-          tar -tzf "${ARCHIVE}" | grep -q "${APP_ID}.desktop"
+          # List the archive into a file first: piping `tar -t` into `grep -q`
+          # makes grep exit early, tar dies of SIGPIPE and `pipefail` reports
+          # the whole step as failed even though the archive is correct.
+          tar -tzf "${ARCHIVE}" > archive-contents.txt
+          grep -Fqx "./snapix" archive-contents.txt
+          grep -Fqx "./${APP_ID}.desktop" archive-contents.txt
+          grep -Fqx "./icons/hicolor/256x256/apps/${APP_ID}.png" archive-contents.txt
+          grep -Fqx "./icons/hicolor/16x16/apps/${APP_ID}.png" archive-contents.txt
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          rm -rf "${STAGE}"
+          rm -rf "${STAGE}" archive-contents.txt
           ls -lh "${ARCHIVE}" "${ARCHIVE}.sha256"
 
       - name: Upload build artifacts
