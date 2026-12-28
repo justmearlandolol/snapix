@@ -34,8 +34,8 @@ jobs:
       - name: Format check
         run: |
           CARGO_TERM_COLOR=never cargo fmt --check > /tmp/fmt.txt 2>&1 || true
-          text=$(head -c 60000 /tmp/fmt.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
           if [ -s /tmp/fmt.txt ]; then
+            text=$(head -c 55000 /tmp/fmt.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=rustfmt-diff::${text}"
           else
             echo "::notice title=rustfmt::clean"
@@ -43,10 +43,12 @@ jobs:
 
       - name: Clippy
         run: |
-          CARGO_TERM_COLOR=never cargo clippy --all-targets --all-features --message-format short -- -D warnings > /tmp/clippy.txt 2>&1 || true
-          tail -c 60000 /tmp/clippy.txt > /tmp/clippy_tail.txt
-          text=$(cat /tmp/clippy_tail.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
-          if grep -qE "^(error|warning)" /tmp/clippy.txt; then
+          CARGO_TERM_COLOR=never cargo clippy --all-targets --all-features \
+            --message-format short -- -D warnings > /tmp/clippy.txt 2>&1 || true
+          grep -E '(^|/)src/.*: (error|warning)|^error(\[|:)|^warning(\[|:)|could not compile|aborting' \
+            /tmp/clippy.txt > /tmp/clippy_f.txt || true
+          if [ -s /tmp/clippy_f.txt ]; then
+            text=$(head -c 55000 /tmp/clippy_f.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=clippy::${text}"
           else
             echo "::notice title=clippy::clean"
@@ -55,12 +57,15 @@ jobs:
       - name: Unit tests
         run: |
           CARGO_TERM_COLOR=never cargo test --message-format short > /tmp/test.txt 2>&1 || true
-          tail -c 40000 /tmp/test.txt > /tmp/test_tail.txt
-          text=$(cat /tmp/test_tail.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
-          if grep -q "test result: FAILED" /tmp/test.txt; then
+          grep -E 'FAILED|panicked|^test result|failures:|^---- |left:|right:|assertion|^error' \
+            /tmp/test.txt > /tmp/test_f.txt || true
+          if grep -q 'test result: FAILED' /tmp/test.txt; then
+            text=$(head -c 55000 /tmp/test_f.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=cargo-test-failed::${text}"
-          elif grep -qE "^error" /tmp/test.txt; then
+          elif grep -qE '^error' /tmp/test.txt; then
+            text=$(head -c 55000 /tmp/clippy_f.txt /tmp/test_f.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=cargo-test-compile::${text}"
           else
+            text=$(grep -E '^test result' /tmp/test.txt | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::notice title=cargo-test::${text}"
           fi

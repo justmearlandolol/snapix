@@ -811,7 +811,10 @@ pub fn pick_monitor_index(monitors: &[MonitorGeom], target: Option<MonitorGeom>)
             }
         }
     }
-    monitors.iter().position(|monitor| monitor.primary).or(Some(0))
+    monitors
+        .iter()
+        .position(|monitor| monitor.primary)
+        .or(Some(0))
 }
 
 /// Grab the desktop of the monitor matching `target`, falling back to the primary
@@ -1156,8 +1159,9 @@ where
 
     let app_cl = app.clone();
     let state_cl = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
-        match receiver.try_recv() {
+    glib::timeout_add_local(
+        std::time::Duration::from_millis(25),
+        move || match receiver.try_recv() {
             Ok(Ok(result)) => {
                 on_capture_complete(&app_cl, &state_cl, result);
                 glib::ControlFlow::Break
@@ -1171,8 +1175,8 @@ where
                 set_status(&state_cl, "Capture thread terminated unexpectedly.");
                 glib::ControlFlow::Break
             }
-        }
-    });
+        },
+    );
 }
 
 /// Start an area selection: hide Snapix, grab the desktop, then map the overlay.
