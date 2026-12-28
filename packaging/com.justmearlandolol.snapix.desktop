@@ -1,11 +1,14 @@
 [Desktop Entry]
 Type=Application
+Version=1.0
 Name=Snapix
+GenericName=Screenshot Tool
 Comment=Lightweight Linux screenshot utility (Area Selection & Full Screen)
 Exec=snapix
-Icon=snapix
+Icon=com.justmearlandolol.snapix
 Terminal=false
 Categories=Utility;Graphics;Photography;
 Keywords=screenshot;capture;snap;screen;area;fullscreen;
 StartupNotify=true
+StartupWMClass=com.justmearlandolol.snapix
 X-GNOME-Autostart-enabled=false
