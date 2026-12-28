@@ -56,7 +56,24 @@ jobs:
             libxcb-xfixes0-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
-            libclang-dev
+            libclang-dev \
+            desktop-file-utils \
+            file
+
+      - name: Validate Linux packaging assets
+        run: |
+          set -euo pipefail
+          desktop-file-validate packaging/com.justmearlandolol.snapix.desktop
+          grep -qx 'Icon=com.justmearlandolol.snapix' packaging/com.justmearlandolol.snapix.desktop
+          grep -qx 'StartupWMClass=com.justmearlandolol.snapix' packaging/com.justmearlandolol.snapix.desktop
+          grep -qx 'Exec=snapix' packaging/com.justmearlandolol.snapix.desktop
+          test -f assets/snapix-icon.png
+          for size in 16 24 32 48 64 128 256 512; do
+            icon="assets/icons/hicolor/${size}x${size}/apps/com.justmearlandolol.snapix.png"
+            test -f "${icon}"
+            file "${icon}" | grep -q "${size} x ${size}"
+          done
+          bash -n scripts/install.sh
 
       - name: Check formatting
         run: cargo fmt --check
@@ -72,15 +89,22 @@ jobs:
 
       - name: Package release archive and SHA256 checksum
         run: |
+          set -euo pipefail
           STAGE="snapix-stage"
           ARCHIVE="snapix-x86_64-unknown-linux-gnu.tar.gz"
+          APP_ID="com.justmearlandolol.snapix"
           rm -rf "${STAGE}"
-          mkdir -p "${STAGE}"
+          mkdir -p "${STAGE}/icons"
           cp target/x86_64-unknown-linux-gnu/release/snapix "${STAGE}/snapix"
-          cp packaging/snapix.desktop "${STAGE}/snapix.desktop"
+          cp "packaging/${APP_ID}.desktop" "${STAGE}/${APP_ID}.desktop"
           cp assets/snapix-icon.png "${STAGE}/snapix-icon.png"
+          cp -r assets/icons/hicolor "${STAGE}/icons/hicolor"
           cp README.md "${STAGE}/README.md"
+          test -f "${STAGE}/icons/hicolor/16x16/apps/${APP_ID}.png"
+          test -f "${STAGE}/icons/hicolor/256x256/apps/${APP_ID}.png"
           tar -czf "${ARCHIVE}" -C "${STAGE}" .
+          tar -tzf "${ARCHIVE}" | grep -q "icons/hicolor/256x256/apps/${APP_ID}.png"
+          tar -tzf "${ARCHIVE}" | grep -q "${APP_ID}.desktop"
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           rm -rf "${STAGE}"
           ls -lh "${ARCHIVE}" "${ARCHIVE}.sha256"

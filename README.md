@@ -7,7 +7,9 @@ All Rust application logic lives in a single source file: `src/main.rs`.
 ## Features
 
 - **Exactly two capture modes**:
-  - **Area Selection** — drag a rectangle over the screen; press `Escape` to cancel.
+  - **Area Selection** — drag a rectangle over the desktop; the surroundings dim, the
+    selected region stays pixel-clear, and the live `width × height` readout follows the
+    pointer. Press `Escape` to cancel.
   - **Full Screen** — capture the primary display.
 - **Preview window** — displays the captured image with true pixel dimensions and capture mode, plus **Save PNG**, **Copy PNG**, and **Close**.
 - **Last capture retained** — closing the preview does not discard the last capture.
@@ -28,8 +30,12 @@ curl -fsSL https://raw.githubusercontent.com/justmearlandolol/snapix/main/script
 The installer verifies the SHA256 checksum and installs under your home directory without `sudo`:
 
 - Binary: `~/.local/bin/snapix`
-- Desktop launcher: `~/.local/share/applications/snapix.desktop`
-- App icon: `~/.local/share/icons/hicolor/256x256/apps/snapix.png`
+- Desktop launcher: `~/.local/share/applications/com.justmearlandolol.snapix.desktop`
+- App icons: `~/.local/share/icons/hicolor/{16,24,32,48,64,128,256,512}x*/apps/com.justmearlandolol.snapix.png`
+
+The launcher is installed under the application ID (`com.justmearlandolol.snapix`) and
+declares `StartupWMClass=com.justmearlandolol.snapix`, so Cinnamon and GNOME can match
+the running window to its launcher, taskbar button and icon.
 
 ### Runtime Dependencies (Linux Mint / Ubuntu)
 
@@ -41,9 +47,49 @@ sudo apt-get install libgtk-4-1 libglib2.0-0 libxcb1 libxcb-randr0 libxcb-shm0 l
 
 ```bash
 rm -f ~/.local/bin/snapix \
-      ~/.local/share/applications/snapix.desktop \
-      ~/.local/share/icons/hicolor/256x256/apps/snapix.png \
+      ~/.local/share/applications/com.justmearlandolol.snapix.desktop \
       ~/.config/autostart/snapix.desktop
+rm -f ~/.local/share/icons/hicolor/*/apps/com.justmearlandolol.snapix.png
+rm -f ~/.local/share/icons/hicolor/256x256/apps/snapix.png
+```
+
+## Area Selection Overlay (Linux / GTK4)
+
+The selection overlay deliberately does **not** depend on window opacity. A GTK4
+toplevel only shows the live desktop through itself when its GDK surface really has
+per-pixel alpha *and* the running X11 compositor blends ARGB windows; without that,
+a translucent overlay is composited as an opaque rectangle and the desktop disappears
+behind it.
+
+Instead the overlay works like `maim`/`slop`/Flameshot:
+
+1. Snapix's own windows are hidden so they cannot end up in the shot.
+2. The desktop of the monitor Snapix is on is grabbed once into a `DesktopFrame`.
+3. That frame is painted as the overlay backdrop (scaled to the logical canvas size).
+4. Everything except the dragged rectangle is dimmed by 45 % and the rectangle itself is
+   repainted from the untouched frame, so the area under inspection stays crisp.
+5. The PNG is cropped out of the *same* frame, which also guarantees the overlay can
+   never appear in the screenshot and keeps HiDPI scaling correct.
+
+If the desktop grab fails, Snapix falls back to the previous behaviour (hide the
+overlay, grab the screen with `xcap`, crop) and reports it in the status line.
+
+## Application Icon (Linux)
+
+- The in-app brand image is compiled into the binary from
+  `assets/icons/hicolor/256x256/apps/com.justmearlandolol.snapix.png`, so it no longer
+  depends on the working directory.
+- The windowing system resolves `Icon=com.justmearlandolol.snapix` from the installed
+  `hicolor` theme, which the installer populates for 16–512 px and refreshes with
+  `gtk-update-icon-cache`.
+- The launcher `com.justmearlandolol.snapix.desktop` uses the same ID as
+  `gtk4::Application` and sets `StartupWMClass`, so Cinnamon's taskbar, window switcher
+  and application menu show the penguin instead of a blank placeholder.
+
+If the icon is cached as blank, log out and back in once or run:
+
+```bash
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 ```
 
 ## Global Shortcut (`Ctrl+S`) and Session Compatibility
@@ -74,7 +120,12 @@ cargo build --release
 - [ ] Launch Snapix and verify icon, name, and exactly two modes.
 - [ ] Close main window; verify process stays running.
 - [ ] Press `Ctrl+S` while focused on Snapix and via Cinnamon custom shortcut (`snapix --capture`).
-- [ ] Test Area Selection (including reverse-direction drag and `Escape` cancel).
+- [ ] Test Area Selection: desktop stays visible, the rectangle follows the pointer, the
+      dimensions update live, reverse-direction drag works, `Escape` cancels.
+- [ ] Verify the selection PNG contains exactly the dragged region (compare with the
+      `width × height` readout).
+- [ ] Verify the Snapix icon in the main window, title bar, preview window, application
+      menu, Cinnamon taskbar and window switcher.
 - [ ] Test Full Screen capture and verify Snapix UI is not captured.
 - [ ] Verify preview dimensions match actual PNG dimensions.
 - [ ] Verify **Copy PNG** pastes an image into GIMP / LibreOffice.

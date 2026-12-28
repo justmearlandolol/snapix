@@ -3,11 +3,13 @@
 //! All Rust application logic lives in this single file (`src/main.rs`):
 //! - Application startup, single-instance guard, and background-first lifecycle
 //! - Native GTK4 main window, preview window, settings window, and area-selection overlay
+//! - Frozen-desktop selection overlay (backdrop grab, dimmed surroundings, live dimensions)
 //! - Exactly two capture modes: `AreaSelection` and `FullScreen`
 //! - Session detection (X11 / Wayland) and honest global shortcut (`Ctrl+S`) status reporting
 //! - PNG encoding, atomic file saving with collision suffixing, and `image/png` clipboard copy
 //! - Persistent XDG settings and optional user-controlled XDG autostart
 //! - On-demand process memory (RSS) reporting from `/proc/self/status`
+//! - Compiled-in application icon plus `hicolor` theme integration for the launcher
 //! - Unit tests for core logic
 
 use std::cell::RefCell;
@@ -20,6 +22,10 @@ use std::thread;
 
 use chrono::Local;
 use gdk4::glib;
+// GTK4's prelude re-exports the gdk/gsk preludes but not glib's, so the glib
+// traits used here (`Cast::upcast`, `IsA`) are imported explicitly.
+use gdk4::glib::prelude::*;
+use gtk4::cairo::{self, Filter, FontSlant, FontWeight, ImageSurface, Matrix, SurfacePattern};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DrawingArea, Entry,
@@ -36,9 +42,34 @@ use xcap::Monitor;
 
 const APP_ID: &str = "com.justmearlandolol.snapix";
 const APP_NAME: &str = "Snapix";
+/// Icon theme name used for title bars, Cinnamon taskbar entries and the launcher.
+/// It must match `Icon=` in the installed `.desktop` file and the basename of the
+/// installed `hicolor` PNGs, which is why it reuses the application ID.
+const APP_ICON_NAME: &str = APP_ID;
+/// Icon embedded into the binary so the in-app branding never depends on the
+/// current working directory or on files installed next to the executable.
+const APP_ICON_PNG: &[u8] =
+    include_bytes!("../assets/icons/hicolor/256x256/apps/com.justmearlandolol.snapix.png");
+/// Pointer size of the brand icon in the main window.
+const BRAND_ICON_PIXEL_SIZE: i32 = 40;
+/// Desktop `.desktop` entry shipped with the release archive (`Icon=APP_ICON_NAME`).
+const DESKTOP_ENTRY_FILE: &str = "com.justmearlandolol.snapix.desktop";
 const DEFAULT_FILENAME_TEMPLATE: &str = "Snapix_%Y-%m-%d_%H-%M-%S.png";
 const MIN_SELECTION_PX: i32 = 8;
 const MAX_CAPTURE_PIXELS: u64 = 100_000_000; // Safety guard against unbounded allocation
+
+/// Opacity of the dim layer painted over the desktop outside the selection.
+const SELECTION_DIM_ALPHA: f64 = 0.45;
+/// Accent colour of the selection border, in cairo RGB units.
+const SELECTION_ACCENT_RGB: (f64, f64, f64) = (1.0, 0.78, 0.16);
+/// Selection border width in logical pixels.
+const SELECTION_BORDER_WIDTH: f64 = 2.0;
+const SELECTION_LABEL_FONT_SIZE: f64 = 13.0;
+/// Colour used when no desktop frame could be grabbed (kept dark but honest).
+const OVERLAY_FALLBACK_RGB: (f64, f64, f64) = (0.09, 0.10, 0.12);
+/// Delay between hiding Snapix's windows and grabbing the desktop, so the window
+/// manager has repainted the desktop before the frame is taken.
+const OVERLAY_HIDE_SETTLE_MS: u64 = 140;
 
 // ============================================================================
 // Core Types
@@ -152,6 +183,44 @@ impl SelectionRect {
     /// Validate that the rectangle meets the minimum sensible pixel size.
     pub fn is_valid(&self, min_size: i32) -> bool {
         self.width >= min_size && self.height >= min_size
+    }
+
+    /// Exclusive right edge in logical pixels.
+    pub fn right(&self) -> i32 {
+        self.x + self.width
+    }
+
+    /// Exclusive bottom edge in logical pixels.
+    pub fn bottom(&self) -> i32 {
+        self.y + self.height
+    }
+
+    /// Scale the rectangle into frame (physical) pixel space.
+    pub fn scaled(&self, scale_x: f64, scale_y: f64) -> Self {
+        let x0 = (self.x as f64 * scale_x).round();
+        let y0 = (self.y as f64 * scale_y).round();
+        let x1 = (self.right() as f64 * scale_x).round();
+        let y1 = (self.bottom() as f64 * scale_y).round();
+        Self {
+            x: x0 as i32,
+            y: y0 as i32,
+            width: (x1 - x0).max(0.0) as i32,
+            height: (y1 - y0).max(0.0) as i32,
+        }
+    }
+
+    /// Clamp the rectangle into a `width` x `height` frame, keeping it non-negative.
+    pub fn clamped_to(&self, width: i32, height: i32) -> Self {
+        let x0 = self.x.clamp(0, width.max(0));
+        let y0 = self.y.clamp(0, height.max(0));
+        let x1 = self.right().clamp(0, width.max(0));
+        let y1 = self.bottom().clamp(0, height.max(0));
+        Self {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0),
+            height: (y1 - y0).max(0),
+        }
     }
 }
 
@@ -321,9 +390,10 @@ fn sync_autostart(enabled: bool) -> Result<(), String> {
              Name=Snapix\n\
              Comment=Lightweight Linux screenshot utility\n\
              Exec={exe}\n\
-             Icon=snapix\n\
+             Icon={APP_ICON_NAME}\n\
              Terminal=false\n\
              Categories=Utility;Graphics;\n\
+             StartupWMClass={APP_ID}\n\
              X-GNOME-Autostart-enabled=true\n"
         );
         atomic_write(&path, entry.as_bytes())
@@ -582,29 +652,7 @@ fn trigger_capture(app: &Application, state: &Rc<RefCell<AppState>>) {
     match mode {
         CaptureMode::FullScreen => {
             set_status(state, "Capturing full screen...");
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                let _ = tx.send(capture_full_screen());
-            });
-            let state_cl = Rc::clone(state);
-            let app_cl = app.clone();
-            glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
-                match rx.try_recv() {
-                    Ok(Ok(result)) => {
-                        on_capture_complete(&app_cl, &state_cl, result);
-                        glib::ControlFlow::Break
-                    }
-                    Ok(Err(err)) => {
-                        set_status(&state_cl, format!("Capture error: {err}"));
-                        glib::ControlFlow::Break
-                    }
-                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        set_status(&state_cl, "Capture thread terminated unexpectedly.");
-                        glib::ControlFlow::Break
-                    }
-                }
-            });
+            run_capture_job(app, state, capture_full_screen);
         }
         CaptureMode::AreaSelection => {
             show_area_selection_overlay(app, state);
@@ -653,60 +701,561 @@ fn save_capture_to_disk(
 }
 
 // ============================================================================
+// Desktop Frame Backdrop
+// ============================================================================
+//
+// Why the overlay paints a grabbed desktop frame instead of relying on window
+// opacity:
+//
+// A GTK4 toplevel only shows the live desktop through itself when the GDK
+// surface really has per-pixel alpha *and* the X11 compositor blends ARGB
+// windows. On plain X11 sessions (no compositor, or a compositor that does not
+// pick the ARGB visual for this window) a translucent window is composited as an
+// opaque one, so the user sees a solid rectangle instead of the desktop.
+//
+// Snapix therefore grabs the desktop *before* mapping the overlay, paints that
+// still frame as the canvas backdrop, and crops the final PNG out of the very
+// same frame. That keeps the desktop visible on every X11/Wayland/compositor
+// combination and makes it impossible for the overlay to appear in the shot.
+
+/// A full-monitor desktop grab in RGBA8, row-major, `width * height * 4` bytes.
+#[derive(Debug)]
+pub struct DesktopFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl DesktopFrame {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("Desktop frame has zero dimensions.".to_string());
+        }
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MAX_CAPTURE_PIXELS {
+            return Err(format!("Desktop frame ({width}x{height}) is too large."));
+        }
+        let expected = width as usize * height as usize * 4;
+        if rgba.len() != expected {
+            return Err(format!("Desktop frame size mismatch: got {}.", rgba.len()));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Everything the overlay needs from the pre-captured desktop: the cairo surface
+/// used as backdrop and the raw frame used to crop the final PNG.
+struct FrozenDesktop {
+    surface: Option<ImageSurface>,
+    frame: Option<DesktopFrame>,
+}
+
+impl FrozenDesktop {
+    fn new(frame: DesktopFrame, surface: Option<ImageSurface>) -> Self {
+        Self {
+            surface,
+            frame: Some(frame),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            surface: None,
+            frame: None,
+        }
+    }
+}
+
+type BackdropCell = Rc<RefCell<Option<ImageSurface>>>;
+type FrameCell = Rc<RefCell<Option<DesktopFrame>>>;
+
+/// Logical monitor geometry, used to match a GDK monitor against an xcap monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MonitorGeom {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Pick the monitor that best matches `target`.
+///
+/// GDK reports logical coordinates (already divided by the display scale factor)
+/// while xcap reports physical pixels, so monitors are compared through the
+/// implied scale instead of assuming a 1:1 pixel mapping.
+pub fn pick_monitor_index(monitors: &[MonitorGeom], target: Option<MonitorGeom>) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if let Some(target) = target {
+        if target.width > 0 && target.height > 0 {
+            for (index, monitor) in monitors.iter().enumerate() {
+                if monitor.width == 0 || monitor.height == 0 {
+                    continue;
+                }
+                let scale_x = f64::from(monitor.width) / f64::from(target.width);
+                let scale_y = f64::from(monitor.height) / f64::from(target.height);
+                if (scale_x - scale_y).abs() > 0.02 {
+                    continue;
+                }
+                let origin_x = (f64::from(target.x) * scale_x).round() as i32;
+                let origin_y = (f64::from(target.y) * scale_y).round() as i32;
+                if monitor.x == origin_x && monitor.y == origin_y {
+                    return Some(index);
+                }
+            }
+        }
+    }
+    monitors.iter().position(|monitor| monitor.primary).or(Some(0))
+}
+
+/// Grab the desktop of the monitor matching `target`, falling back to the primary
+/// monitor when the target cannot be resolved.
+fn capture_desktop_frame(target: Option<MonitorGeom>) -> Result<DesktopFrame, String> {
+    let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
+    let geometries: Vec<MonitorGeom> = monitors
+        .iter()
+        .map(|monitor| MonitorGeom {
+            x: monitor.x().unwrap_or(0),
+            y: monitor.y().unwrap_or(0),
+            width: monitor.width().unwrap_or(0),
+            height: monitor.height().unwrap_or(0),
+            primary: monitor.is_primary().unwrap_or(false),
+        })
+        .collect();
+    let selected = pick_monitor_index(&geometries, target);
+    let index = selected.ok_or_else(|| "No monitors detected.".to_string())?;
+    let image = monitors[index]
+        .capture_image()
+        .map_err(|e| format!("Desktop grab failed: {e}"))?;
+    DesktopFrame::new(image.width(), image.height(), image.into_raw())
+}
+
+/// Resolve the monitor a Snapix window currently lives on.
+///
+/// This has to run while the window is still mapped: hiding a window unrealizes
+/// its GDK surface, which is what the monitor lookup is based on.
+fn monitor_target_for_window(
+    window: Option<&ApplicationWindow>,
+) -> Option<(gdk4::Monitor, MonitorGeom)> {
+    let window = window?;
+    let surface = window.surface()?;
+    let monitor = surface.display().monitor_at_surface(&surface)?;
+    let geometry = monitor.geometry();
+    let target = MonitorGeom {
+        x: geometry.x(),
+        y: geometry.y(),
+        width: geometry.width().max(0) as u32,
+        height: geometry.height().max(0) as u32,
+        primary: false,
+    };
+    Some((monitor, target))
+}
+
+/// Convert an RGBA frame into a cairo surface usable as the overlay backdrop.
+///
+/// cairo's 24-bit RGB format is stored as native-endian `0x00RRGGBB` (BGR byte
+/// order on little-endian machines), so red and blue are swapped while copying
+/// and the padding byte of each pixel is left untouched.
+pub fn desktop_frame_to_surface(frame: &DesktopFrame) -> Result<ImageSurface, String> {
+    let width = i32::try_from(frame.width).map_err(|_| "Frame too wide.".to_string())?;
+    let height = i32::try_from(frame.height).map_err(|_| "Frame too tall.".to_string())?;
+    let created = ImageSurface::create(cairo::Format::Rgb24, width, height);
+    let mut surface = created.map_err(|e| format!("Cannot allocate backdrop: {e}"))?;
+    let raw_stride = surface.stride();
+    let stride = usize::try_from(raw_stride).map_err(|_| "Invalid stride.".to_string())?;
+    let row_bytes = frame.width as usize * 4;
+    let needed = stride * height as usize;
+    {
+        let borrowed = surface.data();
+        let mut data = borrowed.map_err(|e| format!("Cannot write backdrop: {e}"))?;
+        if data.len() < needed {
+            return Err("Backdrop buffer is too small.".to_string());
+        }
+        for (row, source_row) in frame.rgba.chunks_exact(row_bytes).enumerate() {
+            let start = row * stride;
+            let destination_row = &mut data[start..start + row_bytes];
+            let sources = source_row.chunks_exact(4);
+            let destinations = destination_row.chunks_exact_mut(4);
+            for (source, destination) in sources.zip(destinations) {
+                destination[0] = source[2];
+                destination[1] = source[1];
+                destination[2] = source[0];
+            }
+        }
+    }
+    surface.mark_dirty();
+    Ok(surface)
+}
+
+// ============================================================================
+// Selection Canvas Rendering
+// ============================================================================
+
+/// Paint the desktop backdrop scaled onto the whole canvas.
+fn paint_backdrop(cr: &cairo::Context, backdrop: Option<&ImageSurface>, width: f64, height: f64) {
+    if let Some(surface) = backdrop {
+        let source_width = f64::from(surface.width());
+        let source_height = f64::from(surface.height());
+        if source_width > 0.0 && source_height > 0.0 {
+            let scale_x = width / source_width;
+            let scale_y = height / source_height;
+            let matrix = Matrix::new(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0);
+            let pattern = SurfacePattern::create(surface);
+            pattern.set_filter(Filter::Bilinear);
+            pattern.set_matrix(matrix);
+            if cr.set_source(&pattern).is_ok() {
+                let _ = cr.paint();
+                return;
+            }
+        }
+    }
+    let (r, g, b) = OVERLAY_FALLBACK_RGB;
+    cr.set_source_rgb(r, g, b);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+}
+
+/// Draw a small dark pill with `text` at (`x`, `y`) and return its size.
+fn paint_label_pill(cr: &cairo::Context, text: &str, x: f64, y: f64) -> (f64, f64) {
+    cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
+    cr.set_font_size(SELECTION_LABEL_FONT_SIZE);
+    let Ok(extents) = cr.text_extents(text) else {
+        return (0.0, 0.0);
+    };
+    let padding_x = 8.0;
+    let padding_y = 5.0;
+    let width = extents.width() + padding_x * 2.0;
+    let height = extents.height() + padding_y * 2.0;
+
+    cr.set_source_rgba(0.04, 0.05, 0.07, 0.78);
+    cr.rectangle(x, y, width, height);
+    let _ = cr.fill();
+
+    let text_x = x + padding_x - extents.x_bearing();
+    let text_y = y + padding_y - extents.y_bearing();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+    cr.move_to(text_x, text_y);
+    let _ = cr.show_text(text);
+    (width, height)
+}
+
+/// Draw the selection border: a dark outline for contrast plus the accent line.
+fn paint_selection_border(cr: &cairo::Context, rect: SelectionRect) {
+    let (x, y) = (f64::from(rect.x), f64::from(rect.y));
+    let (width, height) = (f64::from(rect.width), f64::from(rect.height));
+
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+    cr.set_line_width(SELECTION_BORDER_WIDTH + 2.0);
+    cr.rectangle(x, y, width, height);
+    let _ = cr.stroke();
+
+    let (r, g, b) = SELECTION_ACCENT_RGB;
+    cr.set_source_rgba(r, g, b, 1.0);
+    cr.set_line_width(SELECTION_BORDER_WIDTH);
+    cr.rectangle(x, y, width, height);
+    let _ = cr.stroke();
+}
+
+/// Draw the live `width × height` readout next to the selection.
+fn paint_dimension_label(
+    cr: &cairo::Context,
+    rect: SelectionRect,
+    canvas_width: f64,
+    canvas_height: f64,
+) {
+    let text = format!("{} × {} px", rect.width, rect.height);
+    cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
+    cr.set_font_size(SELECTION_LABEL_FONT_SIZE);
+    let Ok(extents) = cr.text_extents(&text) else {
+        return;
+    };
+    let pill_width = extents.width() + 16.0;
+    let pill_height = extents.height() + 10.0;
+
+    let mut x = f64::from(rect.x);
+    let mut y = f64::from(rect.bottom()) + 8.0;
+    if y + pill_height > canvas_height {
+        y = f64::from(rect.bottom()) - pill_height - 8.0;
+    }
+    if y < 0.0 {
+        y = f64::from(rect.y) + 8.0;
+    }
+    if x + pill_width > canvas_width {
+        x = canvas_width - pill_width - 4.0;
+    }
+    let x = x.max(4.0);
+    paint_label_pill(cr, &text, x, y);
+}
+
+/// Draw the "drag to select" hint shown before a drag starts.
+fn paint_hint(cr: &cairo::Context, canvas_width: f64) {
+    const HINT: &str = "Drag to select an area - Esc to cancel";
+    cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
+    cr.set_font_size(SELECTION_LABEL_FONT_SIZE);
+    let Ok(extents) = cr.text_extents(HINT) else {
+        return;
+    };
+    let width = extents.width() + 20.0;
+    let x = ((canvas_width - width) / 2.0).max(4.0);
+    paint_label_pill(cr, HINT, x, 28.0);
+}
+
+/// Render the whole selection canvas: desktop backdrop, dimmed surroundings, a
+/// perfectly clear selection window, its border and the live pixel dimensions.
+pub fn paint_selection_canvas(
+    cr: &cairo::Context,
+    backdrop: Option<&ImageSurface>,
+    canvas_width: f64,
+    canvas_height: f64,
+    selection: Option<SelectionRect>,
+) {
+    if canvas_width <= 0.0 || canvas_height <= 0.0 {
+        return;
+    }
+
+    paint_backdrop(cr, backdrop, canvas_width, canvas_height);
+
+    let selection = selection.filter(|rect| rect.width > 0 && rect.height > 0);
+    let Some(rect) = selection else {
+        paint_hint(cr, canvas_width);
+        return;
+    };
+
+    // Dim everything, then repaint the untouched backdrop inside the selection so
+    // the region under inspection stays crisp and fully visible.
+    cr.set_source_rgba(0.0, 0.0, 0.0, SELECTION_DIM_ALPHA);
+    cr.rectangle(0.0, 0.0, canvas_width, canvas_height);
+    let _ = cr.fill();
+
+    let (x, y) = (f64::from(rect.x), f64::from(rect.y));
+    let (width, height) = (f64::from(rect.width), f64::from(rect.height));
+    let _ = cr.save();
+    cr.rectangle(x, y, width, height);
+    cr.clip();
+    paint_backdrop(cr, backdrop, canvas_width, canvas_height);
+    let _ = cr.restore();
+
+    paint_selection_border(cr, rect);
+    paint_dimension_label(cr, rect, canvas_width, canvas_height);
+}
+
+/// Crop the selection out of a pre-captured desktop frame.
+///
+/// `canvas_width`/`canvas_height` are the logical size of the overlay the user
+/// dragged on while the frame holds physical pixels, so the ratio between the two
+/// is exactly the display scale factor.
+pub fn capture_region_from_frame(
+    frame: &DesktopFrame,
+    rect: SelectionRect,
+    canvas_width: f64,
+    canvas_height: f64,
+) -> Result<CaptureResult, String> {
+    if canvas_width <= 0.0 || canvas_height <= 0.0 {
+        return Err("Selection canvas has no size.".to_string());
+    }
+    if !rect.is_valid(MIN_SELECTION_PX) {
+        return Err("Selection is too small.".to_string());
+    }
+
+    let scale_x = f64::from(frame.width) / canvas_width;
+    let scale_y = f64::from(frame.height) / canvas_height;
+    // Move the logical selection into frame pixels, then keep it inside the frame.
+    let scaled = rect.scaled(scale_x, scale_y);
+    let crop = scaled.clamped_to(frame.width as i32, frame.height as i32);
+
+    if crop.width == 0 || crop.height == 0 {
+        return Err("Selection is outside the captured display.".to_string());
+    }
+    let crop_width = crop.width as u32;
+    let crop_height = crop.height as u32;
+    if crop_width < MIN_SELECTION_PX as u32 || crop_height < MIN_SELECTION_PX as u32 {
+        return Err("Selection is too small after scaling.".to_string());
+    }
+
+    let frame_row_bytes = frame.width as usize * 4;
+    let crop_row_bytes = crop_width as usize * 4;
+    let mut pixels = Vec::with_capacity(crop_row_bytes * crop_height as usize);
+    for row in crop.y..crop.bottom() {
+        let start = row as usize * frame_row_bytes + crop.x as usize * 4;
+        pixels.extend_from_slice(&frame.rgba[start..start + crop_row_bytes]);
+    }
+
+    let png_bytes = encode_rgba_to_png(crop_width, crop_height, &pixels)?;
+    Ok(CaptureResult {
+        png_bytes,
+        width: crop_width,
+        height: crop_height,
+        mode: CaptureMode::AreaSelection,
+        timestamp: Local::now(),
+    })
+}
+
+// ============================================================================
 // Area Selection Overlay Window
 // ============================================================================
 
 type DragCoordinates = (f64, f64, f64, f64);
 type DragState = Rc<RefCell<Option<DragCoordinates>>>;
+/// Snapix windows hidden while the desktop frame is grabbed.
+type RestoreState = Rc<RefCell<Option<Vec<Window>>>>;
 
+/// Convert the raw drag coordinates into a normalized selection rectangle.
+fn selection_from_drag(coords: Option<DragCoordinates>) -> Option<SelectionRect> {
+    let (sx, sy, cx, cy) = coords?;
+    Some(SelectionRect::from_points(sx, sy, cx, cy))
+}
+
+/// Hide Snapix's own windows so they cannot become part of the desktop frame.
+fn hide_snapix_windows(state: &Rc<RefCell<AppState>>) -> Vec<Window> {
+    let candidates = {
+        let s = state.borrow();
+        let mut windows: Vec<Window> = Vec::new();
+        if let Some(win) = s.main_window.clone() {
+            windows.push(win.upcast::<Window>());
+        }
+        if let Some(win) = s.preview_window.clone() {
+            windows.push(win);
+        }
+        windows
+    };
+    let mut hidden = Vec::new();
+    for window in candidates {
+        if window.is_visible() {
+            window.set_visible(false);
+            hidden.push(window);
+        }
+    }
+    hidden
+}
+
+/// Restore the windows hidden by [`hide_snapix_windows`]; safe to call twice.
+fn restore_snapix_windows(restore: &RestoreState) {
+    let windows = restore.borrow_mut().take();
+    if let Some(windows) = windows {
+        for window in windows {
+            window.set_visible(true);
+        }
+    }
+}
+
+/// Run a capture job off the GTK main thread and report the result back on it.
+fn run_capture_job<F>(app: &Application, state: &Rc<RefCell<AppState>>, job: F)
+where
+    F: FnOnce() -> Result<CaptureResult, String> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(job());
+    });
+
+    let app_cl = app.clone();
+    let state_cl = Rc::clone(state);
+    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+        match receiver.try_recv() {
+            Ok(Ok(result)) => {
+                on_capture_complete(&app_cl, &state_cl, result);
+                glib::ControlFlow::Break
+            }
+            Ok(Err(err)) => {
+                set_status(&state_cl, format!("Capture error: {err}"));
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                set_status(&state_cl, "Capture thread terminated unexpectedly.");
+                glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+/// Start an area selection: hide Snapix, grab the desktop, then map the overlay.
 fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>) {
+    // Resolve the monitor *before* hiding windows, because hiding unrealizes the
+    // GDK surface the monitor lookup is based on.
+    let target = {
+        let main_window = state.borrow().main_window.clone();
+        monitor_target_for_window(main_window.as_ref())
+    };
+    let (monitor, geometry) = target.unzip();
+
+    let restore: RestoreState = Rc::new(RefCell::new(Some(hide_snapix_windows(state))));
+
+    let app_cl = app.clone();
+    let state_cl = Rc::clone(state);
+    glib::timeout_add_local_once(
+        std::time::Duration::from_millis(OVERLAY_HIDE_SETTLE_MS),
+        move || {
+            let desktop = match capture_desktop_frame(geometry) {
+                Ok(frame) => match desktop_frame_to_surface(&frame) {
+                    Ok(surface) => FrozenDesktop::new(frame, Some(surface)),
+                    Err(err) => {
+                        set_status(&state_cl, format!("Backdrop error: {err}"));
+                        FrozenDesktop::new(frame, None)
+                    }
+                },
+                Err(err) => {
+                    set_status(&state_cl, format!("Desktop grab error: {err}"));
+                    FrozenDesktop::empty()
+                }
+            };
+            let overlay = build_selection_overlay(&app_cl, &state_cl, monitor, desktop, restore);
+            overlay.present();
+        },
+    );
+}
+
+/// Build the fullscreen selection overlay for one monitor.
+fn build_selection_overlay(
+    app: &Application,
+    state: &Rc<RefCell<AppState>>,
+    monitor: Option<gdk4::Monitor>,
+    desktop: FrozenDesktop,
+    restore: RestoreState,
+) -> Window {
     let overlay = Window::builder()
         .application(app)
         .title("Snapix Area Selection")
         .decorated(false)
         .modal(true)
         .build();
-    overlay.fullscreen();
+    if let Some(monitor) = monitor.as_ref() {
+        overlay.fullscreen_on_monitor(monitor);
+    } else {
+        overlay.fullscreen();
+    }
+
+    let backdrop_cell: BackdropCell = Rc::new(RefCell::new(desktop.surface));
+    let frame_cell: FrameCell = Rc::new(RefCell::new(desktop.frame));
+    let drag_state: DragState = Rc::new(RefCell::new(None));
 
     let drawing_area = DrawingArea::new();
     drawing_area.set_hexpand(true);
     drawing_area.set_vexpand(true);
-
-    let drag_state: DragState = Rc::new(RefCell::new(None));
+    drawing_area.set_cursor_from_name(Some("crosshair"));
 
     {
         let drag_state = Rc::clone(&drag_state);
+        let backdrop_cell = Rc::clone(&backdrop_cell);
         drawing_area.set_draw_func(move |_area, cr, width, height| {
-            // Subtle dim layer
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-            cr.rectangle(0.0, 0.0, width as f64, height as f64);
-            let _ = cr.fill();
-
+            // Copy the drag coordinates out of the borrow before painting: holding
+            // the `Ref` across the paint call keeps the cell borrowed and would
+            // make any later `borrow_mut()` panic.
             let current = *drag_state.borrow();
-            if let Some((sx, sy, cx, cy)) = current {
-                let rect = SelectionRect::from_points(sx, sy, cx, cy);
-                // Clear inside selection
-                cr.set_operator(gtk4::cairo::Operator::Clear);
-                cr.rectangle(
-                    rect.x as f64,
-                    rect.y as f64,
-                    rect.width as f64,
-                    rect.height as f64,
-                );
-                let _ = cr.fill();
-                cr.set_operator(gtk4::cairo::Operator::Over);
-
-                // Outline
-                cr.set_source_rgba(0.95, 0.72, 0.12, 1.0);
-                cr.set_line_width(2.0);
-                cr.rectangle(
-                    rect.x as f64,
-                    rect.y as f64,
-                    rect.width as f64,
-                    rect.height as f64,
-                );
-                let _ = cr.stroke();
-            }
+            let selection = selection_from_drag(current);
+            paint_selection_canvas(
+                cr,
+                backdrop_cell.borrow().as_ref(),
+                f64::from(width),
+                f64::from(height),
+                selection,
+            );
         });
     }
 
@@ -723,10 +1272,8 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
         let drag_state = Rc::clone(&drag_state);
         let da = drawing_area.clone();
         drag.connect_drag_update(move |_g, ox, oy| {
-            // Copy the current start point out of the immutable borrow first so the
-            // mutable borrow below does not overlap it. Holding `*drag_state.borrow()`
-            // across the `if let` kept the immutable Ref alive and made the following
-            // `borrow_mut()` panic with "RefCell already borrowed".
+            // Copy the start point out of the immutable borrow first so the mutable
+            // borrow below does not overlap it (see the RefCell fixes in PR #2).
             let current = *drag_state.borrow();
             if let Some((sx, sy, _, _)) = current {
                 *drag_state.borrow_mut() = Some((sx, sy, sx + ox, sy + oy));
@@ -736,25 +1283,46 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
     }
     {
         let drag_state = Rc::clone(&drag_state);
+        let frame_cell = Rc::clone(&frame_cell);
         let overlay_cl = overlay.clone();
         let app_cl = app.clone();
         let state_cl = Rc::clone(state);
+        let restore_cl = Rc::clone(&restore);
+        let da = drawing_area.clone();
         drag.connect_drag_end(move |_g, ox, oy| {
             let coords = drag_state.borrow_mut().take();
+            // Read the canvas size before closing: unmapping the overlay may clear
+            // the widget allocation.
+            let canvas = (f64::from(da.width()), f64::from(da.height()));
             overlay_cl.close();
-            if let Some((sx, sy, _, _)) = coords {
-                let rect = SelectionRect::from_points(sx, sy, sx + ox, sy + oy);
-                if !rect.is_valid(MIN_SELECTION_PX) {
-                    set_status(&state_cl, "Selection cancelled (too small).");
-                    return;
-                }
+            restore_snapix_windows(&restore_cl);
+
+            let Some((sx, sy, _, _)) = coords else {
+                return;
+            };
+            let rect = SelectionRect::from_points(sx, sy, sx + ox, sy + oy);
+            if !rect.is_valid(MIN_SELECTION_PX) {
+                set_status(&state_cl, "Area selection cancelled (too small).");
+                return;
+            }
+
+            // Move the frozen frame out of the cell before the job runs so the
+            // capture never holds a `RefCell` borrow across a UI callback.
+            let frozen = frame_cell.borrow_mut().take();
+            if let Some(frame) = frozen {
+                set_status(&state_cl, "Capturing area selection...");
+                run_capture_job(&app_cl, &state_cl, move || {
+                    capture_region_from_frame(&frame, rect, canvas.0, canvas.1)
+                });
+            } else {
+                // No frozen frame was available: the overlay is already hidden, so
+                // fall back to the live screen grab used by earlier versions.
                 let app_inner = app_cl.clone();
                 let state_inner = Rc::clone(&state_cl);
-                // Small delay so the overlay is completely hidden before capture.
-                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(160), move || {
                     match capture_region(rect) {
                         Ok(result) => on_capture_complete(&app_inner, &state_inner, result),
-                        Err(err) => set_status(&state_inner, format!("Area capture error: {err}")),
+                        Err(err) => set_status(&state_inner, format!("Capture error: {err}")),
                     }
                 });
             }
@@ -764,11 +1332,15 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
 
     let key_ctrl = EventControllerKey::new();
     {
+        let drag_state = Rc::clone(&drag_state);
         let overlay_cl = overlay.clone();
         let state_cl = Rc::clone(state);
+        let restore_cl = Rc::clone(&restore);
         key_ctrl.connect_key_pressed(move |_ctrl, key, _code, _mods| {
             if key == gdk4::Key::Escape {
+                drag_state.borrow_mut().take();
                 overlay_cl.close();
+                restore_snapix_windows(&restore_cl);
                 set_status(&state_cl, "Area selection cancelled.");
                 glib::Propagation::Stop
             } else {
@@ -778,8 +1350,18 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
     }
     overlay.add_controller(key_ctrl);
 
+    // Safety net: never leave the main window hidden if the overlay is torn down
+    // by anything other than drag-end or Escape.
+    {
+        let restore_cl = Rc::clone(&restore);
+        overlay.connect_close_request(move |_| {
+            restore_snapix_windows(&restore_cl);
+            glib::Propagation::Proceed
+        });
+    }
+
     overlay.set_child(Some(&drawing_area));
-    overlay.present();
+    overlay
 }
 
 // ============================================================================
@@ -803,6 +1385,7 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         .default_width(720)
         .default_height(480)
         .build();
+    apply_window_icon(&win);
 
     let vbox = GtkBox::new(Orientation::Vertical, 8);
     vbox.set_margin_top(10);
@@ -915,6 +1498,7 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         .default_width(480)
         .resizable(false)
         .build();
+    apply_window_icon(&win);
 
     let vbox = GtkBox::new(Orientation::Vertical, 10);
     vbox.set_margin_top(14);
@@ -1085,6 +1669,37 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 }
 
 // ============================================================================
+// Application Icon
+// ============================================================================
+
+/// Decode the compiled-in brand icon into a texture.
+///
+/// Reading the PNG from the binary (instead of `assets/snapix-icon.png`) means the
+/// icon shows up no matter where Snapix is started from: a relative path resolved
+/// against the working directory was the reason the brand image used to fall back
+/// to a missing-icon placeholder.
+fn app_icon_texture() -> Option<gdk4::Texture> {
+    let bytes = glib::Bytes::from_static(APP_ICON_PNG);
+    gdk4::Texture::from_bytes(&bytes).ok()
+}
+
+/// Build the branded image shown in the main window header row.
+fn brand_icon_image() -> Image {
+    let image = match app_icon_texture() {
+        Some(texture) => Image::from_paintable(Some(&texture)),
+        None => Image::from_icon_name(APP_ICON_NAME),
+    };
+    image.set_pixel_size(BRAND_ICON_PIXEL_SIZE);
+    image
+}
+
+/// Point a window at the installed icon theme entry so title bars, Cinnamon's
+/// taskbar and the window switcher can resolve `com.justmearlandolol.snapix`.
+fn apply_window_icon(window: &impl IsA<Window>) {
+    window.set_icon_name(Some(APP_ICON_NAME));
+}
+
+// ============================================================================
 // Main Window
 // ============================================================================
 
@@ -1101,6 +1716,7 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         .resizable(false)
         .build();
     win.set_titlebar(Some(&header));
+    apply_window_icon(&win);
 
     let vbox = GtkBox::new(Orientation::Vertical, 12);
     vbox.set_margin_top(16);
@@ -1111,17 +1727,7 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     // Branding row
     let brand_row = GtkBox::new(Orientation::Horizontal, 10);
     brand_row.set_halign(Align::Center);
-    let icon_path = Path::new("assets/snapix-icon.png");
-    let icon = if icon_path.exists() {
-        let img = Image::from_file(icon_path);
-        img.set_pixel_size(40);
-        img
-    } else {
-        let img = Image::from_icon_name("snapix");
-        img.set_pixel_size(40);
-        img
-    };
-    brand_row.append(&icon);
+    brand_row.append(&brand_icon_image());
     let name_lbl = Label::new(Some(APP_NAME));
     name_lbl.add_css_class("title-2");
     brand_row.append(&name_lbl);
@@ -1309,6 +1915,11 @@ fn main() {
     }));
 
     app.connect_activate(move |app| {
+        // Register the application icon for every window (X11 title bars, taskbar,
+        // window switcher). The theme lookup uses the installed `hicolor` entry,
+        // while the in-app brand image is compiled into the binary.
+        Window::set_default_icon_name(APP_ICON_NAME);
+
         // Clone the window handle and release the immutable borrow before building
         // or presenting UI. In edition 2021, an `if let` scrutinee borrow can remain
         // alive through the `else` branch, whose window setup takes `borrow_mut()`.
@@ -1319,7 +1930,14 @@ fn main() {
             build_main_window(app, &state);
         }
         if capture_on_launch {
-            trigger_capture(app, &state);
+            // Give the main window a moment to be mapped: the first capture resolves
+            // its monitor from the window surface, and the frozen desktop frame must
+            // not contain a half-drawn Snapix window.
+            let app_cl = app.clone();
+            let state_cl = Rc::clone(&state);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                trigger_capture(&app_cl, &state_cl);
+            });
         }
     });
 
@@ -1511,5 +2129,354 @@ mod tests {
             state.borrow_mut().main_window = Some(1);
         }
         assert_eq!(state.borrow().main_window, Some(1));
+    }
+
+    // ------------------------------------------------------------------
+    // Selection overlay rendering / frozen-frame crop regressions
+    // ------------------------------------------------------------------
+
+    /// Read one pixel from a 24-bit cairo surface as `(r, g, b)`.
+    /// cairo stores `0x00RRGGBB` little-endian, i.e. the bytes are B, G, R, pad.
+    fn rgb_at(surface: &mut ImageSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let stride = usize::try_from(surface.stride()).unwrap();
+        let data = surface.data().expect("surface data");
+        let offset = y as usize * stride + x as usize * 4;
+        (data[offset + 2], data[offset + 1], data[offset])
+    }
+
+    fn solid_frame(width: u32, height: u32, rgba: [u8; 4]) -> DesktopFrame {
+        let pixels = rgba.repeat((width * height) as usize);
+        DesktopFrame::new(width, height, pixels).unwrap()
+    }
+
+    fn frame_with_coordinates(width: u32, height: u32) -> DesktopFrame {
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[x as u8, y as u8, 0, 255]);
+            }
+        }
+        DesktopFrame::new(width, height, rgba).unwrap()
+    }
+
+    #[test]
+    fn test_desktop_frame_validation() {
+        assert!(DesktopFrame::new(0, 10, Vec::new()).is_err());
+        assert!(DesktopFrame::new(2, 2, vec![0; 8]).is_err());
+        assert!(DesktopFrame::new(2, 2, vec![0; 16]).is_ok());
+    }
+
+    #[test]
+    fn test_desktop_frame_to_surface_preserves_rgb_channels() {
+        let mut rgba = Vec::new();
+        rgba.extend_from_slice(&[10, 20, 30, 255]);
+        rgba.extend_from_slice(&[200, 150, 100, 255]);
+        let frame = DesktopFrame::new(2, 1, rgba).unwrap();
+        let mut surface = desktop_frame_to_surface(&frame).unwrap();
+        surface.flush();
+        assert_eq!(rgb_at(&mut surface, 0, 0), (10, 20, 30));
+        assert_eq!(rgb_at(&mut surface, 1, 0), (200, 150, 100));
+    }
+
+    // Before a drag starts the canvas must show the untouched desktop: no dim
+    // layer and certainly no solid replacement colour.
+    #[test]
+    fn test_paint_selection_canvas_keeps_desktop_visible_before_drag() {
+        let frame = solid_frame(20, 20, [200, 100, 50, 255]);
+        let backdrop = desktop_frame_to_surface(&frame).unwrap();
+        let mut canvas = ImageSurface::create(cairo::Format::Rgb24, 20, 20).unwrap();
+        {
+            let cr = cairo::Context::new(&canvas).unwrap();
+            paint_selection_canvas(&cr, Some(&backdrop), 20.0, 20.0, None);
+        }
+        canvas.flush();
+        assert_eq!(rgb_at(&mut canvas, 10, 5), (200, 100, 50));
+    }
+
+    // While dragging: surroundings are dimmed and the selection stays pixel-clear.
+    #[test]
+    fn test_paint_selection_canvas_dims_outside_and_clears_selection() {
+        let frame = solid_frame(20, 20, [200, 100, 50, 255]);
+        let backdrop = desktop_frame_to_surface(&frame).unwrap();
+        let mut canvas = ImageSurface::create(cairo::Format::Rgb24, 20, 20).unwrap();
+        let selection = SelectionRect {
+            x: 5,
+            y: 5,
+            width: 10,
+            height: 10,
+        };
+        {
+            let cr = cairo::Context::new(&canvas).unwrap();
+            paint_selection_canvas(&cr, Some(&backdrop), 20.0, 20.0, Some(selection));
+        }
+        canvas.flush();
+
+        let (r, g, b) = rgb_at(&mut canvas, 10, 10);
+        assert_eq!((r, g, b), (200, 100, 50), "selection must stay clear");
+
+        let (r, g, b) = rgb_at(&mut canvas, 1, 1);
+        assert!((i32::from(r) - 110).abs() <= 3, "red was {r}");
+        assert!((i32::from(g) - 55).abs() <= 3, "green was {g}");
+        assert!((i32::from(b) - 28).abs() <= 3, "blue was {b}");
+        assert!(r > 0 && g > 0, "the dim layer must not be black");
+    }
+
+    #[test]
+    fn test_paint_selection_canvas_without_backdrop_stays_dark() {
+        let mut canvas = ImageSurface::create(cairo::Format::Rgb24, 600, 60).unwrap();
+        {
+            let cr = cairo::Context::new(&canvas).unwrap();
+            paint_selection_canvas(&cr, None, 600.0, 60.0, None);
+        }
+        canvas.flush();
+        let (r, g, b) = rgb_at(&mut canvas, 2, 55);
+        assert!(r <= 40 && g <= 40 && b <= 45, "got {r},{g},{b}");
+    }
+
+    #[test]
+    fn test_paint_selection_canvas_ignores_empty_canvas() {
+        let canvas = ImageSurface::create(cairo::Format::Rgb24, 4, 4).unwrap();
+        {
+            let cr = cairo::Context::new(&canvas).unwrap();
+            paint_selection_canvas(&cr, None, 0.0, 0.0, None);
+        }
+        canvas.flush();
+    }
+
+    #[test]
+    fn test_selection_from_drag_normalizes_direction() {
+        let forward = selection_from_drag(Some((10.0, 20.0, 40.0, 60.0))).unwrap();
+        let backward = selection_from_drag(Some((40.0, 60.0, 10.0, 20.0))).unwrap();
+        assert_eq!(forward, backward);
+        assert_eq!(forward.x, 10);
+        assert_eq!(forward.y, 20);
+        assert_eq!(forward.width, 30);
+        assert_eq!(forward.height, 40);
+        assert!(selection_from_drag(None).is_none());
+    }
+
+    #[test]
+    fn test_selection_rect_scaling_and_clamping() {
+        let rect = SelectionRect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(rect.right(), 40);
+        assert_eq!(rect.bottom(), 60);
+
+        let scaled = SelectionRect {
+            x: 20,
+            y: 40,
+            width: 60,
+            height: 80,
+        };
+        assert_eq!(rect.scaled(2.0, 2.0), scaled);
+
+        let clamped = SelectionRect {
+            x: 10,
+            y: 20,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(rect.clamped_to(20, 30), clamped);
+    }
+
+    #[test]
+    fn test_capture_region_from_frame_crops_requested_area() {
+        let frame = frame_with_coordinates(32, 32);
+        let rect = SelectionRect {
+            x: 4,
+            y: 6,
+            width: 10,
+            height: 8,
+        };
+        let result = capture_region_from_frame(&frame, rect, 32.0, 32.0).unwrap();
+        assert_eq!(result.width, 10);
+        assert_eq!(result.height, 8);
+        assert_eq!(result.mode, CaptureMode::AreaSelection);
+
+        let decoded = image::load_from_memory(&result.png_bytes).unwrap();
+        assert_eq!(decoded.width(), 10);
+        assert_eq!(decoded.height(), 8);
+        let pixels = decoded.to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [4, 6, 0, 255]);
+        assert_eq!(pixels.get_pixel(9, 7).0, [13, 13, 0, 255]);
+    }
+
+    // The overlay canvas is measured in logical pixels while the frozen frame is
+    // physical, so a 2x display must double the crop exactly once.
+    #[test]
+    fn test_capture_region_from_frame_applies_display_scale() {
+        let frame = frame_with_coordinates(32, 32);
+        let rect = SelectionRect {
+            x: 2,
+            y: 3,
+            width: 8,
+            height: 8,
+        };
+        let result = capture_region_from_frame(&frame, rect, 16.0, 16.0).unwrap();
+        assert_eq!(result.width, 16);
+        assert_eq!(result.height, 16);
+        let decoded = image::load_from_memory(&result.png_bytes).unwrap();
+        let pixels = decoded.to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [4, 6, 0, 255]);
+        assert_eq!(pixels.get_pixel(1, 1).0, [5, 7, 0, 255]);
+    }
+
+    #[test]
+    fn test_capture_region_from_frame_rejects_invalid_selections() {
+        let frame = solid_frame(10, 10, [255, 255, 255, 255]);
+        let tiny = SelectionRect {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
+        let tiny_result = capture_region_from_frame(&frame, tiny, 10.0, 10.0);
+        assert!(tiny_result.is_err());
+
+        let outside = SelectionRect {
+            x: 40,
+            y: 40,
+            width: 10,
+            height: 10,
+        };
+        let clipped = capture_region_from_frame(&frame, outside, 10.0, 10.0);
+        assert!(clipped.is_err());
+
+        let valid = SelectionRect {
+            x: 1,
+            y: 1,
+            width: 5,
+            height: 5,
+        };
+        assert!(capture_region_from_frame(&frame, valid, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn test_capture_region_from_frame_clamps_to_frame_bounds() {
+        let frame = solid_frame(20, 20, [200, 0, 0, 255]);
+        let rect = SelectionRect {
+            x: 10,
+            y: 10,
+            width: 14,
+            height: 14,
+        };
+        let result = capture_region_from_frame(&frame, rect, 20.0, 20.0).unwrap();
+        assert_eq!(result.width, 10);
+        assert_eq!(result.height, 10);
+    }
+
+    #[test]
+    fn test_pick_monitor_index_matches_scaled_monitor() {
+        let monitors = [
+            MonitorGeom {
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+                primary: true,
+            },
+            MonitorGeom {
+                x: 2880,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+        ];
+        // GDK reports logical geometry: the second monitor starts at x=1440 on a
+        // 2x display, while xcap reports its physical origin of 2880.
+        let second = MonitorGeom {
+            x: 1440,
+            y: 0,
+            width: 960,
+            height: 540,
+            primary: false,
+        };
+        assert_eq!(pick_monitor_index(&monitors, Some(second)), Some(1));
+
+        let first = MonitorGeom {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            primary: false,
+        };
+        assert_eq!(pick_monitor_index(&monitors, Some(first)), Some(0));
+        assert_eq!(pick_monitor_index(&monitors, None), Some(0));
+        assert!(pick_monitor_index(&[], None).is_none());
+    }
+
+    #[test]
+    fn test_pick_monitor_index_falls_back_to_primary() {
+        let monitors = [
+            MonitorGeom {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+            MonitorGeom {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                primary: true,
+            },
+        ];
+        let unrelated = MonitorGeom {
+            x: 5000,
+            y: 5000,
+            width: 800,
+            height: 600,
+            primary: false,
+        };
+        assert_eq!(pick_monitor_index(&monitors, Some(unrelated)), Some(1));
+    }
+
+    // ------------------------------------------------------------------
+    // Application icon regressions
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_embedded_app_icon_is_valid_png() {
+        let decoded = image::load_from_memory(APP_ICON_PNG).expect("embedded icon");
+        assert_eq!(decoded.width(), 256);
+        assert_eq!(decoded.height(), 256);
+    }
+
+    #[test]
+    fn test_icon_theme_assets_exist_for_standard_sizes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons/hicolor");
+        for size in [16u32, 24, 32, 48, 64, 128, 256, 512] {
+            let dir = format!("{size}x{size}");
+            let path = root.join(dir).join("apps").join(icon_file_name());
+            assert!(path.is_file(), "missing icon asset: {}", path.display());
+            let bytes = fs::read(&path).unwrap();
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(decoded.width(), size);
+            assert_eq!(decoded.height(), size);
+        }
+    }
+
+    fn icon_file_name() -> String {
+        format!("{APP_ICON_NAME}.png")
+    }
+
+    #[test]
+    fn test_desktop_entry_matches_application_id() {
+        assert_eq!(DESKTOP_ENTRY_FILE, format!("{APP_ID}.desktop"));
+        let entry = include_str!("../packaging/com.justmearlandolol.snapix.desktop");
+        for key in ["Type=Application", "Exec=snapix", "Terminal=false"] {
+            assert!(entry.contains(key), "missing {key}");
+        }
+        let icon = format!("Icon={APP_ICON_NAME}");
+        assert!(entry.contains(&icon), "Icon= must match icon name");
+        let wm_class = format!("StartupWMClass={APP_ID}");
+        assert!(entry.contains(&wm_class), "StartupWMClass must match");
     }
 }
