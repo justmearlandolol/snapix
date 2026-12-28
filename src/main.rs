@@ -388,7 +388,8 @@ fn atomic_write(target: &Path, data: &[u8]) -> Result<(), String> {
         .unwrap_or("snapix.tmp");
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
     {
-        let mut file = File::create(&tmp_path).map_err(|e| format!("Cannot create temp file: {e}"))?;
+        let mut file =
+            File::create(&tmp_path).map_err(|e| format!("Cannot create temp file: {e}"))?;
         file.write_all(data)
             .map_err(|e| format!("Cannot write data: {e}"))?;
         file.sync_all()
@@ -633,7 +634,10 @@ fn on_capture_complete(app: &Application, state: &Rc<RefCell<AppState>>, result:
     show_preview_window(app, state);
 }
 
-fn save_capture_to_disk(state: &Rc<RefCell<AppState>>, result: &CaptureResult) -> Result<PathBuf, String> {
+fn save_capture_to_disk(
+    state: &Rc<RefCell<AppState>>,
+    result: &CaptureResult,
+) -> Result<PathBuf, String> {
     let (save_dir, template) = {
         let s = state.borrow();
         (s.settings.save_dir.clone(), s.settings.filename_template.clone())
@@ -918,7 +922,8 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     vbox.append(&auto_copy_chk);
 
     // Autostart
-    let autostart_chk = CheckButton::with_label("Start Snapix automatically at login (XDG autostart)");
+    let autostart_chk =
+        CheckButton::with_label("Start Snapix automatically at login (XDG autostart)");
     autostart_chk.set_active(current.autostart);
     vbox.append(&autostart_chk);
 
