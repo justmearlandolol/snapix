@@ -1,17 +1,3 @@
-//! Snapix — Lightweight Linux screenshot utility inspired by Mysnap.
-//!
-//! All Rust application logic lives in this single file (`src/main.rs`):
-//! - Application startup, single-instance guard, and background-first lifecycle
-//! - Native GTK4 main window, preview window, settings window, and area-selection overlay
-//! - Frozen-desktop selection overlay (backdrop grab, dimmed surroundings, live dimensions)
-//! - Exactly two capture modes: `AreaSelection` and `FullScreen`
-//! - Session detection (X11 / Wayland) and honest global shortcut (`Ctrl+S`) status reporting
-//! - PNG encoding, atomic file saving with collision suffixing, and `image/png` clipboard copy
-//! - Persistent XDG settings and optional user-controlled XDG autostart
-//! - On-demand process memory (RSS) reporting from `/proc/self/status`
-//! - Compiled-in application icon plus `hicolor` theme integration for the launcher
-//! - Unit tests for core logic
-
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::Write;
@@ -769,7 +755,10 @@ mod x11_hotkey {
 
     static GRAB_ERROR_SEEN: AtomicBool = AtomicBool::new(false);
 
-    unsafe extern "C" fn grab_error_handler(_display: *mut Display, err: *mut XErrorEvent) -> c_int {
+    unsafe extern "C" fn grab_error_handler(
+        _display: *mut Display,
+        err: *mut XErrorEvent,
+    ) -> c_int {
         if !err.is_null() && (*err).error_code == BAD_ACCESS {
             GRAB_ERROR_SEEN.store(true, Ordering::SeqCst);
         }
