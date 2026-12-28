@@ -17,7 +17,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use chrono::Local;
@@ -130,6 +131,8 @@ impl SessionType {
 /// Honest status of the global `Ctrl+S` shortcut registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutStatus {
+    /// System-wide shortcut is actively registered through a desktop/X11 backend.
+    GlobalActive { backend: String, detail: String },
     /// Local accelerator is active while a Snapix window is focused.
     WindowFocusedOnly { reason: String },
     /// Registration failed due to a conflict or unsupported environment.
@@ -139,6 +142,9 @@ pub enum ShortcutStatus {
 impl ShortcutStatus {
     fn summary(&self) -> String {
         match self {
+            ShortcutStatus::GlobalActive { backend, .. } => {
+                format!("Ctrl+S — Global active ({backend})")
+            }
             ShortcutStatus::WindowFocusedOnly { .. } => {
                 "Ctrl+S — Window-focused only (configure Cinnamon shortcut for global)".to_string()
             }
@@ -148,6 +154,7 @@ impl ShortcutStatus {
 
     fn detail(&self) -> &str {
         match self {
+            ShortcutStatus::GlobalActive { detail, .. } => detail,
             ShortcutStatus::WindowFocusedOnly { reason } => reason,
             ShortcutStatus::Unavailable { reason } => reason,
         }
@@ -579,6 +586,343 @@ fn copy_png_to_clipboard(widget: &impl IsA<gtk4::Widget>, png_bytes: &[u8]) -> R
     clipboard
         .set_content(Some(&provider))
         .map_err(|e| format!("Clipboard failed: {e}"))
+}
+
+// ============================================================================
+// X11 Global Shortcut Backend (Ctrl+S via XGrabKey)
+// ============================================================================
+
+/// Modifier mask combinations to grab so Ctrl+S fires regardless of CapsLock/NumLock.
+const GRAB_MOD_BASE: u32 = 1 << 2; // ControlMask
+const GRAB_MOD_CAPS: u32 = 1 << 1; // LockMask
+const GRAB_MOD_NUM: u32 = 1 << 4; // Mod2Mask
+
+fn grab_modifier_variants() -> [u32; 4] {
+    [
+        GRAB_MOD_BASE,
+        GRAB_MOD_BASE | GRAB_MOD_CAPS,
+        GRAB_MOD_BASE | GRAB_MOD_NUM,
+        GRAB_MOD_BASE | GRAB_MOD_CAPS | GRAB_MOD_NUM,
+    ]
+}
+
+/// Returns true if CLI arguments contain `--capture`.
+fn parse_capture_flag<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
+    args.iter().any(|a| a.as_ref() == "--capture")
+}
+
+/// Active global hotkey registration handle. Unregisters and joins the event thread on drop.
+struct GlobalHotkeyGuard {
+    stop_flag: Arc<AtomicBool>,
+    root_window: u64,
+    stop_atom: u64,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl GlobalHotkeyGuard {
+    #[cfg(target_os = "linux")]
+    fn register_x11_ctrl_s<F>(on_trigger: F) -> Result<Self, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        x11_hotkey::register_ctrl_s(on_trigger)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn register_x11_ctrl_s<F>(_on_trigger: F) -> Result<Self, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        Err("X11 global shortcuts are only supported on Linux.".to_string())
+    }
+
+    fn unregister(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        x11_hotkey::send_stop_event(self.root_window, self.stop_atom);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GlobalHotkeyGuard {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11_hotkey {
+    use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, CString};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+
+    use super::{grab_modifier_variants, GlobalHotkeyGuard};
+
+    const KEY_PRESS: c_int = 2;
+    const CLIENT_MESSAGE: c_int = 33;
+    const GRAB_MODE_ASYNC: c_int = 1;
+    const XK_S: c_ulong = 0x0073;
+    const BAD_ACCESS: c_uchar = 10;
+    const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+    const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+
+    #[repr(C)]
+    struct Display {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct XKeyEvent {
+        type_: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: c_ulong,
+        root: c_ulong,
+        subwindow: c_ulong,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        keycode: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct XClientMessageEvent {
+        type_: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: c_ulong,
+        message_type: c_ulong,
+        format: c_int,
+        data: [c_long; 5],
+    }
+
+    #[repr(C)]
+    union XEvent {
+        type_: c_int,
+        xkey: XKeyEvent,
+        xclient: XClientMessageEvent,
+        pad: [c_long; 24],
+    }
+
+    #[repr(C)]
+    struct XErrorEvent {
+        type_: c_int,
+        display: *mut Display,
+        resourceid: c_ulong,
+        serial: c_ulong,
+        error_code: c_uchar,
+        request_code: c_uchar,
+        minor_code: c_uchar,
+    }
+
+    type XErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
+
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(display_name: *const c_char) -> *mut Display;
+        fn XCloseDisplay(display: *mut Display) -> c_int;
+        fn XDefaultRootWindow(display: *mut Display) -> c_ulong;
+        fn XKeysymToKeycode(display: *mut Display, keysym: c_ulong) -> c_uchar;
+        fn XGrabKey(
+            display: *mut Display,
+            keycode: c_int,
+            modifiers: c_uint,
+            grab_window: c_ulong,
+            owner_events: c_int,
+            pointer_mode: c_int,
+            keyboard_mode: c_int,
+        ) -> c_int;
+        fn XUngrabKey(
+            display: *mut Display,
+            keycode: c_int,
+            modifiers: c_uint,
+            grab_window: c_ulong,
+        ) -> c_int;
+        fn XSync(display: *mut Display, discard: c_int) -> c_int;
+        fn XFlush(display: *mut Display) -> c_int;
+        fn XNextEvent(display: *mut Display, event_return: *mut XEvent) -> c_int;
+        fn XInternAtom(
+            display: *mut Display,
+            atom_name: *const c_char,
+            only_if_exists: c_int,
+        ) -> c_ulong;
+        fn XSendEvent(
+            display: *mut Display,
+            w: c_ulong,
+            propagate: c_int,
+            event_mask: c_long,
+            event_send: *mut XEvent,
+        ) -> c_int;
+        fn XSetErrorHandler(handler: XErrorHandler) -> XErrorHandler;
+    }
+
+    static GRAB_ERROR_SEEN: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn grab_error_handler(
+        _display: *mut Display,
+        err: *mut XErrorEvent,
+    ) -> c_int {
+        if !err.is_null() && (*err).error_code == BAD_ACCESS {
+            GRAB_ERROR_SEEN.store(true, Ordering::SeqCst);
+        }
+        0
+    }
+
+    pub fn send_stop_event(root_window: u64, stop_atom: u64) {
+        if root_window == 0 || stop_atom == 0 {
+            return;
+        }
+        unsafe {
+            let dpy = XOpenDisplay(std::ptr::null());
+            if dpy.is_null() {
+                return;
+            }
+            let mut ev = XEvent { pad: [0; 24] };
+            ev.xclient = XClientMessageEvent {
+                type_: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: dpy,
+                window: root_window as c_ulong,
+                message_type: stop_atom as c_ulong,
+                format: 32,
+                data: [0; 5],
+            };
+            XSendEvent(
+                dpy,
+                root_window as c_ulong,
+                0,
+                STRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut ev,
+            );
+            XFlush(dpy);
+            XCloseDisplay(dpy);
+        }
+    }
+
+    pub fn register_ctrl_s<F>(on_trigger: F) -> Result<GlobalHotkeyGuard, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let (init_tx, init_rx) = mpsc::channel::<Result<(u64, u64), String>>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_cl = Arc::clone(&stop_flag);
+
+        let handle = thread::Builder::new()
+            .name("snapix-x11-hotkey".to_string())
+            .spawn(move || unsafe {
+                let dpy = XOpenDisplay(std::ptr::null());
+                if dpy.is_null() {
+                    let _ = init_tx.send(Err(
+                        "Could not open X11 display for global Ctrl+S shortcut.".to_string(),
+                    ));
+                    return;
+                }
+
+                let root = XDefaultRootWindow(dpy);
+                let keycode = XKeysymToKeycode(dpy, XK_S);
+                if keycode == 0 {
+                    XCloseDisplay(dpy);
+                    let _ = init_tx.send(Err(
+                        "Could not map XK_S to an X11 keycode for global Ctrl+S.".to_string(),
+                    ));
+                    return;
+                }
+
+                let atom_name = CString::new("SNAPIX_HOTKEY_STOP").unwrap_or_default();
+                let stop_atom = XInternAtom(dpy, atom_name.as_ptr(), 0);
+
+                GRAB_ERROR_SEEN.store(false, Ordering::SeqCst);
+                let prev_handler = XSetErrorHandler(Some(grab_error_handler));
+
+                let mods = grab_modifier_variants();
+                for m in mods {
+                    XGrabKey(
+                        dpy,
+                        keycode as c_int,
+                        m as c_uint,
+                        root,
+                        0,
+                        GRAB_MODE_ASYNC,
+                        GRAB_MODE_ASYNC,
+                    );
+                }
+                XSync(dpy, 0);
+                XSetErrorHandler(prev_handler);
+
+                if GRAB_ERROR_SEEN.load(Ordering::SeqCst) {
+                    for m in mods {
+                        XUngrabKey(dpy, keycode as c_int, m as c_uint, root);
+                    }
+                    XSync(dpy, 0);
+                    XCloseDisplay(dpy);
+                    let _ = init_tx.send(Err(
+                        "Ctrl+S is already grabbed by another application or desktop shortcut."
+                            .to_string(),
+                    ));
+                    return;
+                }
+
+                if init_tx.send(Ok((root as u64, stop_atom as u64))).is_err() {
+                    for m in mods {
+                        XUngrabKey(dpy, keycode as c_int, m as c_uint, root);
+                    }
+                    XSync(dpy, 0);
+                    XCloseDisplay(dpy);
+                    return;
+                }
+
+                let mut ev = XEvent { pad: [0; 24] };
+                while !stop_cl.load(Ordering::SeqCst) {
+                    XNextEvent(dpy, &mut ev);
+                    let ev_type = ev.type_;
+                    if ev_type == CLIENT_MESSAGE && ev.xclient.message_type == stop_atom {
+                        break;
+                    }
+                    if ev_type == KEY_PRESS
+                        && ev.xkey.keycode == keycode as c_uint
+                        && !stop_cl.load(Ordering::SeqCst)
+                    {
+                        on_trigger();
+                    }
+                }
+
+                for m in mods {
+                    XUngrabKey(dpy, keycode as c_int, m as c_uint, root);
+                }
+                XSync(dpy, 0);
+                XCloseDisplay(dpy);
+            })
+            .map_err(|e| format!("Failed to spawn X11 hotkey thread: {e}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok((root_window, stop_atom))) => Ok(GlobalHotkeyGuard {
+                stop_flag,
+                root_window,
+                stop_atom,
+                thread: Some(handle),
+            }),
+            Ok(Err(msg)) => {
+                let _ = handle.join();
+                Err(msg)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("X11 hotkey thread exited unexpectedly during initialization.".to_string())
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1888,11 +2232,16 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 // Entry Point
 // ============================================================================
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let capture_on_launch = args.iter().any(|a| a == "--capture");
+thread_local! {
+    static UI_CONTEXT: RefCell<Option<(Application, Rc<RefCell<AppState>>)>> =
+        const { RefCell::new(None) };
+}
 
-    let app = Application::builder().application_id(APP_ID).build();
+fn main() {
+    let app = Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
 
     let (settings, load_warn) = load_settings();
     let session = SessionType::detect();
@@ -1915,34 +2264,104 @@ fn main() {
         mode_full_btn: None,
     }));
 
-    app.connect_activate(move |app| {
-        // Register the application icon for every window (X11 title bars, taskbar,
-        // window switcher). The theme lookup uses the installed `hicolor` entry,
-        // while the in-app brand image is compiled into the binary.
-        Window::set_default_icon_name(APP_ICON_NAME);
+    let hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>> =
+        Rc::new(RefCell::new(None));
+    let hotkey_guard: Rc<RefCell<Option<GlobalHotkeyGuard>>> = Rc::new(RefCell::new(None));
 
-        // Clone the window handle and release the immutable borrow before building
-        // or presenting UI. In edition 2021, an `if let` scrutinee borrow can remain
-        // alive through the `else` branch, whose window setup takes `borrow_mut()`.
-        let main_window = state.borrow().main_window.clone();
-        if let Some(win) = main_window {
-            win.present();
-        } else {
-            build_main_window(app, &state);
-        }
-        if capture_on_launch {
-            // Give the main window a moment to be mapped: the first capture resolves
-            // its monitor from the window surface, and the frozen desktop frame must
-            // not contain a half-drawn Snapix window.
-            let app_cl = app.clone();
-            let state_cl = Rc::clone(&state);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-                trigger_capture(&app_cl, &state_cl);
+    {
+        let state_cl = Rc::clone(&state);
+        let hold_cl = Rc::clone(&hold_guard);
+        let hotkey_cl = Rc::clone(&hotkey_guard);
+        app.connect_startup(move |app| {
+            // Register the application icon for every window (X11 title bars, taskbar,
+            // window switcher). The theme lookup uses the installed `hicolor` entry,
+            // while the in-app brand image is compiled into the binary.
+            Window::set_default_icon_name(APP_ICON_NAME);
+
+            // Keep the process alive when all windows are hidden (background mode).
+            *hold_cl.borrow_mut() = Some(app.hold());
+
+            UI_CONTEXT.with(|ctx| {
+                *ctx.borrow_mut() = Some((app.clone(), Rc::clone(&state_cl)));
             });
-        }
-    });
 
-    app.run_with_args(&[] as &[&str]);
+            // Register global Ctrl+S shortcut once on X11. Do not silently claim global
+            // support if registration fails (e.g., BadAccess conflict or Wayland).
+            if state_cl.borrow().session == SessionType::X11 && hotkey_cl.borrow().is_none() {
+                match GlobalHotkeyGuard::register_x11_ctrl_s(|| {
+                    glib::idle_add(|| {
+                        UI_CONTEXT.with(|ctx| {
+                            if let Some((app, state)) = ctx.borrow().as_ref() {
+                                trigger_capture(app, state);
+                            }
+                        });
+                        glib::ControlFlow::Break
+                    });
+                }) {
+                    Ok(guard) => {
+                        *hotkey_cl.borrow_mut() = Some(guard);
+                        state_cl.borrow_mut().shortcut_status = ShortcutStatus::GlobalActive {
+                            backend: "X11".to_string(),
+                            detail: "Ctrl+S is registered globally on X11 (XGrabKey). Works \
+                                     while Snapix is visible, minimized, or hidden in the \
+                                     background."
+                                .to_string(),
+                        };
+                    }
+                    Err(reason) => {
+                        state_cl.borrow_mut().shortcut_status =
+                            ShortcutStatus::Unavailable { reason };
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let state_cl = Rc::clone(&state);
+        app.connect_command_line(move |app, cmd_line| {
+            let args = cmd_line.arguments();
+            let capture_requested = parse_capture_flag(&args);
+
+            // Clone the window handle and release the immutable borrow before building
+            // or presenting UI. In edition 2021, an `if let` scrutinee borrow can remain
+            // alive through the `else` branch, whose window setup takes `borrow_mut()`.
+            let main_window = state_cl.borrow().main_window.clone();
+            if let Some(win) = main_window {
+                win.present();
+            } else {
+                build_main_window(app, &state_cl);
+            }
+
+            if capture_requested {
+                // Give the main window a moment to be mapped: the first capture resolves
+                // its monitor from the window surface, and the frozen desktop frame must
+                // not contain a half-drawn Snapix window.
+                let app_cl = app.clone();
+                let state_cl2 = Rc::clone(&state_cl);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    trigger_capture(&app_cl, &state_cl2);
+                });
+            }
+            0
+        });
+    }
+
+    {
+        let hold_cl = Rc::clone(&hold_guard);
+        let hotkey_cl = Rc::clone(&hotkey_guard);
+        app.connect_shutdown(move |_| {
+            if let Some(mut guard) = hotkey_cl.borrow_mut().take() {
+                guard.unregister();
+            }
+            UI_CONTEXT.with(|ctx| {
+                *ctx.borrow_mut() = None;
+            });
+            let _ = hold_cl.borrow_mut().take();
+        });
+    }
+
+    app.run();
 }
 
 // ============================================================================
@@ -2481,5 +2900,33 @@ mod tests {
         assert!(entry.contains(&icon), "Icon= must match icon name");
         let wm_class = format!("StartupWMClass={APP_ID}");
         assert!(entry.contains(&wm_class), "StartupWMClass must match");
+    }
+
+    #[test]
+    fn test_global_active_shortcut_status_formatting() {
+        let status = ShortcutStatus::GlobalActive {
+            backend: "X11".to_string(),
+            detail: "Global XGrabKey active".to_string(),
+        };
+        assert_eq!(status.summary(), "Ctrl+S — Global active (X11)");
+        assert_eq!(status.detail(), "Global XGrabKey active");
+    }
+
+    #[test]
+    fn test_grab_modifier_variants_cover_lock_keys() {
+        let mods = grab_modifier_variants();
+        assert_eq!(mods.len(), 4);
+        assert!(mods.contains(&GRAB_MOD_BASE));
+        assert!(mods.contains(&(GRAB_MOD_BASE | GRAB_MOD_CAPS)));
+        assert!(mods.contains(&(GRAB_MOD_BASE | GRAB_MOD_NUM)));
+        assert!(mods.contains(&(GRAB_MOD_BASE | GRAB_MOD_CAPS | GRAB_MOD_NUM)));
+    }
+
+    #[test]
+    fn test_parse_capture_flag() {
+        assert!(!parse_capture_flag(&["snapix"]));
+        assert!(!parse_capture_flag(&["snapix", "--other"]));
+        assert!(parse_capture_flag(&["snapix", "--capture"]));
+        assert!(parse_capture_flag(&["snapix", "--foo", "--capture"]));
     }
 }
