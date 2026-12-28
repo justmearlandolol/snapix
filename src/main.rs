@@ -655,6 +655,9 @@ fn save_capture_to_disk(
 // Area Selection Overlay Window
 // ============================================================================
 
+type DragCoordinates = (f64, f64, f64, f64);
+type DragState = Rc<RefCell<Option<DragCoordinates>>>;
+
 fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>) {
     let overlay = Window::builder()
         .application(app)
@@ -668,7 +671,7 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
     drawing_area.set_hexpand(true);
     drawing_area.set_vexpand(true);
 
-    let drag_state: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
+    let drag_state: DragState = Rc::new(RefCell::new(None));
 
     {
         let drag_state = Rc::clone(&drag_state);
