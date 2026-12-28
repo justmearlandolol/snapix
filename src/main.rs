@@ -1301,10 +1301,7 @@ mod tests {
     #[test]
     fn test_filename_appends_png_extension_and_rejects_traversal() {
         let dt = Local.with_ymd_and_hms(2026, 5, 14, 9, 30, 45).unwrap();
-        assert_eq!(
-            format_filename("shot_%Y", &dt).unwrap(),
-            "shot_2026.png"
-        );
+        assert_eq!(format_filename("shot_%Y", &dt).unwrap(), "shot_2026.png");
         assert!(format_filename("../evil.png", &dt).is_err());
         assert!(format_filename("dir/file.png", &dt).is_err());
         assert!(format_filename("   ", &dt).is_err());
