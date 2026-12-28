@@ -1,0 +1,30 @@
+[package]
+name = "snapix"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Linux screenshot utility inspired by Mysnap"
+license = "MIT"
+repository = "https://github.com/justmearlandolol/snapix"
+
+[[bin]]
+name = "snapix"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_10"] }
+glib = "0.20"
+gdk4 = "0.9"
+gio = "0.20"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "5.0"
+xcap = "0.11"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
