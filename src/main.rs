@@ -623,8 +623,9 @@ fn on_capture_complete(app: &Application, state: &Rc<RefCell<AppState>>, result:
 
     let mut status = format!("Captured {mode_label} ({dims})");
     if auto_copy {
-        if let Some(ref win) = state.borrow().main_window {
-            match copy_png_to_clipboard(win, &result.png_bytes) {
+        let main_window = state.borrow().main_window.clone();
+        if let Some(win) = main_window {
+            match copy_png_to_clipboard(&win, &result.png_bytes) {
                 Ok(()) => status.push_str(" — Copied PNG to clipboard"),
                 Err(e) => status.push_str(&format!(" — Clipboard error: {e}")),
             }
@@ -681,7 +682,8 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
             cr.rectangle(0.0, 0.0, width as f64, height as f64);
             let _ = cr.fill();
 
-            if let Some((sx, sy, cx, cy)) = *drag_state.borrow() {
+            let current = *drag_state.borrow();
+            if let Some((sx, sy, cx, cy)) = current {
                 let rect = SelectionRect::from_points(sx, sy, cx, cy);
                 // Clear inside selection
                 cr.set_operator(gtk4::cairo::Operator::Clear);
@@ -721,7 +723,12 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
         let drag_state = Rc::clone(&drag_state);
         let da = drawing_area.clone();
         drag.connect_drag_update(move |_g, ox, oy| {
-            if let Some((sx, sy, _, _)) = *drag_state.borrow() {
+            // Copy the current start point out of the immutable borrow first so the
+            // mutable borrow below does not overlap it. Holding `*drag_state.borrow()`
+            // across the `if let` kept the immutable Ref alive and made the following
+            // `borrow_mut()` panic with "RefCell already borrowed".
+            let current = *drag_state.borrow();
+            if let Some((sx, sy, _, _)) = current {
                 *drag_state.borrow_mut() = Some((sx, sy, sx + ox, sy + oy));
                 da.queue_draw();
             }
@@ -785,7 +792,8 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         None => return,
     };
 
-    if let Some(old) = state.borrow_mut().preview_window.take() {
+    let old_preview = state.borrow_mut().preview_window.take();
+    if let Some(old) = old_preview {
         old.close();
     }
 
@@ -833,8 +841,17 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         let state_cl = Rc::clone(state);
         let win_cl = win.clone();
         copy_btn.connect_clicked(move |_| {
-            if let Some(ref c) = state_cl.borrow().last_capture {
-                match copy_png_to_clipboard(&win_cl, &c.png_bytes) {
+            // Extract the PNG bytes out of the immutable borrow before mutating state
+            // via `set_status`. Previously `if let Some(ref c) = state_cl.borrow()...`
+            // kept the immutable Ref alive while `set_status` performed `borrow_mut()`,
+            // causing a "RefCell already borrowed" panic.
+            let bytes = state_cl
+                .borrow()
+                .last_capture
+                .as_ref()
+                .map(|c| c.png_bytes.clone());
+            if let Some(bytes) = bytes {
+                match copy_png_to_clipboard(&win_cl, &bytes) {
                     Ok(()) => set_status(&state_cl, "Copied PNG image to clipboard."),
                     Err(e) => set_status(&state_cl, format!("Clipboard error: {e}")),
                 }
@@ -886,7 +903,8 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 // ============================================================================
 
 fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
-    if let Some(ref existing) = state.borrow().settings_window {
+    let existing = state.borrow().settings_window.clone();
+    if let Some(existing) = existing {
         existing.present();
         return;
     }
@@ -1020,22 +1038,27 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
                 return;
             }
             let new_autostart = autostart_chk.is_active();
-            let mut s = state_cl.borrow_mut();
-            s.settings.save_dir = PathBuf::from(dir_entry.text().to_string());
-            s.settings.filename_template = tpl;
-            s.settings.auto_copy = auto_copy_chk.is_active();
-            s.settings.autostart = new_autostart;
-
             let mut msg = "Settings saved.".to_string();
-            if let Err(e) = save_settings(&s.settings) {
-                msg = format!("Settings save error: {e}");
-            } else if let Err(e) = sync_autostart(new_autostart) {
-                msg = format!("Autostart update error: {e}");
-            }
-            s.status_message = msg.clone();
-            if let Some(ref lbl) = s.status_label {
+            let status_label = {
+                let mut s = state_cl.borrow_mut();
+                s.settings.save_dir = PathBuf::from(dir_entry.text().to_string());
+                s.settings.filename_template = tpl;
+                s.settings.auto_copy = auto_copy_chk.is_active();
+                s.settings.autostart = new_autostart;
+
+                if let Err(e) = save_settings(&s.settings) {
+                    msg = format!("Settings save error: {e}");
+                } else if let Err(e) = sync_autostart(new_autostart) {
+                    msg = format!("Autostart update error: {e}");
+                }
+                s.status_message = msg.clone();
+                s.status_label.clone()
+            };
+            if let Some(lbl) = status_label {
                 lbl.set_text(&msg);
             }
+            // The close-request callback clears `settings_window` through the same
+            // `RefCell`, so the mutable borrow must be released before closing.
             win_cl.close();
         });
     }
@@ -1158,8 +1181,17 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         let state_cl = Rc::clone(state);
         let win_cl = win.clone();
         copy_last_btn.connect_clicked(move |_| {
-            if let Some(ref c) = state_cl.borrow().last_capture {
-                match copy_png_to_clipboard(&win_cl, &c.png_bytes) {
+            // Extract the PNG bytes out of the immutable borrow before mutating state
+            // via `set_status`. Previously `if let Some(ref c) = state_cl.borrow()...`
+            // kept the immutable Ref alive while `set_status` performed `borrow_mut()`,
+            // causing a "RefCell already borrowed" panic.
+            let bytes = state_cl
+                .borrow()
+                .last_capture
+                .as_ref()
+                .map(|c| c.png_bytes.clone());
+            if let Some(bytes) = bytes {
+                match copy_png_to_clipboard(&win_cl, &bytes) {
                     Ok(()) => set_status(&state_cl, "Copied last screenshot to clipboard."),
                     Err(e) => set_status(&state_cl, format!("Clipboard error: {e}")),
                 }
@@ -1277,7 +1309,11 @@ fn main() {
     }));
 
     app.connect_activate(move |app| {
-        if let Some(ref win) = state.borrow().main_window {
+        // Clone the window handle and release the immutable borrow before building
+        // or presenting UI. In edition 2021, an `if let` scrutinee borrow can remain
+        // alive through the `else` branch, whose window setup takes `borrow_mut()`.
+        let main_window = state.borrow().main_window.clone();
+        if let Some(win) = main_window {
             win.present();
         } else {
             build_main_window(app, &state);
@@ -1380,5 +1416,100 @@ mod tests {
         assert_eq!(snap.rss_kib, 20480);
         assert_eq!(snap.vms_kib, 123456);
         assert!((snap.rss_mib() - 20.0).abs() < 0.01);
+    }
+
+    fn borrow_panics(f: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+    }
+
+    // The old `if let` pattern keeps the immutable `Ref` alive while the callback
+    // takes a mutable borrow. Copying the coordinates first releases it before the
+    // mutable borrow, matching the drag-update callback fix.
+    #[test]
+    fn test_area_selection_drag_update_no_nested_borrow_panic() {
+        let drag_state: DragState = Rc::new(RefCell::new(Some((0.0, 0.0, 0.0, 0.0))));
+
+        let old_drag = Rc::clone(&drag_state);
+        assert!(borrow_panics(|| {
+            if let Some((sx, sy, _, _)) = *old_drag.borrow() {
+                *old_drag.borrow_mut() = Some((sx, sy, sx + 10.0, sy + 10.0));
+            }
+        }));
+
+        assert!(!borrow_panics(|| {
+            let current = *drag_state.borrow();
+            if let Some((sx, sy, _, _)) = current {
+                *drag_state.borrow_mut() = Some((sx, sy, sx + 10.0, sy + 10.0));
+            }
+        }));
+        assert_eq!(*drag_state.borrow(), Some((0.0, 0.0, 10.0, 10.0)));
+    }
+
+    // The copy handlers previously held `state.borrow()` through `ref c` while
+    // `set_status` called `borrow_mut()`. Extracting the bytes first releases the
+    // immutable borrow before any status update.
+    #[test]
+    fn test_copy_last_capture_no_nested_borrow_panic() {
+        struct Capture {
+            bytes: Vec<u8>,
+        }
+        struct State {
+            last_capture: Option<Capture>,
+        }
+
+        let state = Rc::new(RefCell::new(State {
+            last_capture: Some(Capture {
+                bytes: vec![1, 2, 3],
+            }),
+        }));
+
+        let old_state = Rc::clone(&state);
+        assert!(borrow_panics(|| {
+            if let Some(ref c) = old_state.borrow().last_capture {
+                assert!(!c.bytes.is_empty());
+                old_state.borrow_mut().last_capture = None;
+            }
+        }));
+
+        assert!(!borrow_panics(|| {
+            let bytes = state
+                .borrow()
+                .last_capture
+                .as_ref()
+                .map(|c| c.bytes.clone());
+            if let Some(bytes) = bytes {
+                assert_eq!(bytes, vec![1, 2, 3]);
+                state.borrow_mut().last_capture = None;
+            }
+        }));
+        assert!(state.borrow().last_capture.is_none());
+    }
+
+    // On first activation, `main_window` is `None`. The old `if let ... else`
+    // scrutinee borrow remained alive in the `else` branch on edition 2021, while
+    // window construction took `borrow_mut()` at the reported panic location.
+    #[test]
+    fn test_main_window_activation_releases_borrow_before_build() {
+        struct State {
+            main_window: Option<u32>,
+        }
+
+        let state = Rc::new(RefCell::new(State { main_window: None }));
+        let old_state = Rc::clone(&state);
+        assert!(borrow_panics(|| {
+            if let Some(ref win) = old_state.borrow().main_window {
+                assert_eq!(*win, 1);
+            } else {
+                old_state.borrow_mut().main_window = Some(1);
+            }
+        }));
+
+        let main_window = state.borrow().main_window;
+        if let Some(win) = main_window {
+            assert_eq!(win, 1);
+        } else {
+            state.borrow_mut().main_window = Some(1);
+        }
+        assert_eq!(state.borrow().main_window, Some(1));
     }
 }
