@@ -24,8 +24,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Pinned to 1.100.1 to avoid Rust 1.101.0 type-inference regression
+          # (rust-lang/rust#148922) affecting xcap v0.0.14 wayland_capture.rs.
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
