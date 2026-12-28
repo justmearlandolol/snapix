@@ -436,7 +436,7 @@ fn capture_full_screen() -> Result<CaptureResult, String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
     let monitor = monitors
         .iter()
-        .find(|m| m.is_primary())
+        .find(|m| m.is_primary().unwrap_or(false))
         .or_else(|| monitors.first())
         .ok_or_else(|| "No monitors detected.".to_string())?;
 
@@ -466,7 +466,7 @@ fn capture_region(rect: SelectionRect) -> Result<CaptureResult, String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
     let monitor = monitors
         .iter()
-        .find(|m| m.is_primary())
+        .find(|m| m.is_primary().unwrap_or(false))
         .or_else(|| monitors.first())
         .ok_or_else(|| "No monitors detected.".to_string())?;
 
