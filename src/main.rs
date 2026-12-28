@@ -52,8 +52,6 @@ const APP_ICON_PNG: &[u8] =
     include_bytes!("../assets/icons/hicolor/256x256/apps/com.justmearlandolol.snapix.png");
 /// Pointer size of the brand icon in the main window.
 const BRAND_ICON_PIXEL_SIZE: i32 = 40;
-/// Desktop `.desktop` entry shipped with the release archive (`Icon=APP_ICON_NAME`).
-const DESKTOP_ENTRY_FILE: &str = "com.justmearlandolol.snapix.desktop";
 const DEFAULT_FILENAME_TEMPLATE: &str = "Snapix_%Y-%m-%d_%H-%M-%S.png";
 const MIN_SELECTION_PX: i32 = 8;
 const MAX_CAPTURE_PIXELS: u64 = 100_000_000; // Safety guard against unbounded allocation
@@ -883,12 +881,11 @@ pub fn desktop_frame_to_surface(frame: &DesktopFrame) -> Result<ImageSurface, St
         for (row, source_row) in frame.rgba.chunks_exact(row_bytes).enumerate() {
             let start = row * stride;
             let destination_row = &mut data[start..start + row_bytes];
-            let sources = source_row.chunks_exact(4);
-            let destinations = destination_row.chunks_exact_mut(4);
-            for (source, destination) in sources.zip(destinations) {
-                destination[0] = source[2];
-                destination[1] = source[1];
-                destination[2] = source[0];
+            for column in 0..frame.width as usize {
+                let offset = column * 4;
+                destination_row[offset] = source_row[offset + 2];
+                destination_row[offset + 1] = source_row[offset + 1];
+                destination_row[offset + 2] = source_row[offset];
             }
         }
     }
@@ -2473,6 +2470,8 @@ mod tests {
 
     #[test]
     fn test_desktop_entry_matches_application_id() {
+        // Launcher shipped inside the release archive.
+        const DESKTOP_ENTRY_FILE: &str = "com.justmearlandolol.snapix.desktop";
         assert_eq!(DESKTOP_ENTRY_FILE, format!("{APP_ID}.desktop"));
         let entry = include_str!("../packaging/com.justmearlandolol.snapix.desktop");
         for key in ["Type=Application", "Exec=snapix", "Terminal=false"] {
