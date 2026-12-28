@@ -941,8 +941,9 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
             s.shortcut_status.detail().to_string(),
         )
     };
-    let shortcut_hdr =
-        Label::new(Some(&format!("Session: {session_lbl}  •  {shortcut_summary}")));
+    let shortcut_hdr = Label::new(Some(&format!(
+        "Session: {session_lbl}  •  {shortcut_summary}"
+    )));
     shortcut_hdr.set_halign(Align::Start);
     shortcut_hdr.set_wrap(true);
     vbox.append(&shortcut_hdr);
