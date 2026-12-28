@@ -22,9 +22,9 @@ use chrono::Local;
 use gdk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DrawingArea,
-    Entry, EventControllerKey, GestureDrag, HeaderBar, Image, Label, Orientation, Picture,
-    ScrolledWindow, Separator, Window,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DrawingArea, Entry,
+    EventControllerKey, GestureDrag, HeaderBar, Image, Label, Orientation, Picture, ScrolledWindow,
+    Separator, Window,
 };
 use image::{ColorType, ImageBuffer, ImageEncoder, Rgba};
 use serde::{Deserialize, Serialize};
@@ -640,7 +640,10 @@ fn save_capture_to_disk(
 ) -> Result<PathBuf, String> {
     let (save_dir, template) = {
         let s = state.borrow();
-        (s.settings.save_dir.clone(), s.settings.filename_template.clone())
+        (
+            s.settings.save_dir.clone(),
+            s.settings.filename_template.clone(),
+        )
     };
     let filename = format_filename(&template, &result.timestamp)?;
     let target = resolve_non_colliding_path(&save_dir, &filename);
@@ -938,7 +941,8 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
             s.shortcut_status.detail().to_string(),
         )
     };
-    let shortcut_hdr = Label::new(Some(&format!("Session: {session_lbl}  •  {shortcut_summary}")));
+    let shortcut_hdr =
+        Label::new(Some(&format!("Session: {session_lbl}  •  {shortcut_summary}")));
     shortcut_hdr.set_halign(Align::Start);
     shortcut_hdr.set_wrap(true);
     vbox.append(&shortcut_hdr);
@@ -1355,7 +1359,9 @@ mod tests {
 
     #[test]
     fn test_png_encoding_signature_and_decode() {
-        let rgba = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let rgba = vec![
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
         let png = encode_rgba_to_png(2, 2, &rgba).unwrap();
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let decoded = image::load_from_memory(&png).unwrap();
