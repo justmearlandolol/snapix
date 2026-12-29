@@ -9,8 +9,6 @@ use std::thread;
 
 use chrono::Local;
 use gdk4::glib;
-// GTK4's prelude re-exports the gdk/gsk preludes but not glib's, so the glib
-// traits used here (`Cast::upcast`, `IsA`) are imported explicitly.
 use gdk4::glib::prelude::*;
 use gtk4::cairo::{self, Filter, FontSlant, FontWeight, ImageSurface, Matrix, SurfacePattern};
 use gtk4::prelude::*;
@@ -23,44 +21,23 @@ use image::{ColorType, ImageBuffer, ImageEncoder, Rgba};
 use serde::{Deserialize, Serialize};
 use xcap::Monitor;
 
-// ============================================================================
-// Constants
-// ============================================================================
-
 const APP_ID: &str = "com.justmearlandolol.snapix";
 const APP_NAME: &str = "Snapix";
-/// Icon theme name used for title bars, Cinnamon taskbar entries and the launcher.
-/// It must match `Icon=` in the installed `.desktop` file and the basename of the
-/// installed `hicolor` PNGs, which is why it reuses the application ID.
 const APP_ICON_NAME: &str = APP_ID;
-/// Icon embedded into the binary so the in-app branding never depends on the
-/// current working directory or on files installed next to the executable.
 const APP_ICON_PNG: &[u8] =
     include_bytes!("../assets/icons/hicolor/256x256/apps/com.justmearlandolol.snapix.png");
-/// Pointer size of the brand icon in the main window.
 const BRAND_ICON_PIXEL_SIZE: i32 = 40;
 const DEFAULT_FILENAME_TEMPLATE: &str = "Snapix_%Y-%m-%d_%H-%M-%S.png";
 const MIN_SELECTION_PX: i32 = 8;
-const MAX_CAPTURE_PIXELS: u64 = 100_000_000; // Safety guard against unbounded allocation
+const MAX_CAPTURE_PIXELS: u64 = 100_000_000;
 
-/// Opacity of the dim layer painted over the desktop outside the selection.
 const SELECTION_DIM_ALPHA: f64 = 0.45;
-/// Accent colour of the selection border, in cairo RGB units.
 const SELECTION_ACCENT_RGB: (f64, f64, f64) = (1.0, 0.78, 0.16);
-/// Selection border width in logical pixels.
 const SELECTION_BORDER_WIDTH: f64 = 2.0;
 const SELECTION_LABEL_FONT_SIZE: f64 = 13.0;
-/// Colour used when no desktop frame could be grabbed (kept dark but honest).
 const OVERLAY_FALLBACK_RGB: (f64, f64, f64) = (0.09, 0.10, 0.12);
-/// Delay between hiding Snapix's windows and grabbing the desktop, so the window
-/// manager has repainted the desktop before the frame is taken.
 const OVERLAY_HIDE_SETTLE_MS: u64 = 140;
 
-// ============================================================================
-// Core Types
-// ============================================================================
-
-/// Exactly two supported capture modes. No third mode may exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
@@ -77,7 +54,6 @@ impl CaptureMode {
     }
 }
 
-/// Active Linux display session type detected from environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionType {
     X11,
@@ -114,14 +90,10 @@ impl SessionType {
     }
 }
 
-/// Honest status of the global `Ctrl+S` shortcut registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutStatus {
-    /// System-wide shortcut is actively registered through a desktop/X11 backend.
     GlobalActive { backend: String, detail: String },
-    /// Local accelerator is active while a Snapix window is focused.
     WindowFocusedOnly { reason: String },
-    /// Registration failed due to a conflict or unsupported environment.
     Unavailable { reason: String },
 }
 
@@ -147,7 +119,6 @@ impl ShortcutStatus {
     }
 }
 
-/// Normalized rectangle in logical/display pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionRect {
     pub x: i32,
@@ -157,7 +128,6 @@ pub struct SelectionRect {
 }
 
 impl SelectionRect {
-    /// Normalize a drag gesture from any direction (including bottom-right to top-left).
     pub fn from_points(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
         let min_x = x1.min(x2).floor() as i32;
         let min_y = y1.min(y2).floor() as i32;
@@ -171,22 +141,18 @@ impl SelectionRect {
         }
     }
 
-    /// Validate that the rectangle meets the minimum sensible pixel size.
     pub fn is_valid(&self, min_size: i32) -> bool {
         self.width >= min_size && self.height >= min_size
     }
 
-    /// Exclusive right edge in logical pixels.
     pub fn right(&self) -> i32 {
         self.x + self.width
     }
 
-    /// Exclusive bottom edge in logical pixels.
     pub fn bottom(&self) -> i32 {
         self.y + self.height
     }
 
-    /// Scale the rectangle into frame (physical) pixel space.
     pub fn scaled(&self, scale_x: f64, scale_y: f64) -> Self {
         let x0 = (self.x as f64 * scale_x).round();
         let y0 = (self.y as f64 * scale_y).round();
@@ -200,7 +166,6 @@ impl SelectionRect {
         }
     }
 
-    /// Clamp the rectangle into a `width` x `height` frame, keeping it non-negative.
     pub fn clamped_to(&self, width: i32, height: i32) -> Self {
         let x0 = self.x.clamp(0, width.max(0));
         let y0 = self.y.clamp(0, height.max(0));
@@ -215,8 +180,6 @@ impl SelectionRect {
     }
 }
 
-/// Latest captured screenshot owned by Snapix.
-/// Only one full-resolution PNG buffer is retained at a time.
 #[derive(Debug, Clone)]
 pub struct CaptureResult {
     pub png_bytes: Vec<u8>,
@@ -226,7 +189,6 @@ pub struct CaptureResult {
     pub timestamp: chrono::DateTime<Local>,
 }
 
-/// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -252,7 +214,6 @@ impl Default for Settings {
     }
 }
 
-/// On-demand process memory snapshot read from `/proc/self/status`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PerformanceSnapshot {
     pub rss_kib: u64,
@@ -293,7 +254,6 @@ impl PerformanceSnapshot {
     }
 }
 
-/// Central mutable state shared on the GTK main thread.
 struct AppState {
     settings: Settings,
     last_capture: Option<CaptureResult>,
@@ -309,10 +269,6 @@ struct AppState {
     mode_area_btn: Option<Button>,
     mode_full_btn: Option<Button>,
 }
-
-// ============================================================================
-// Settings & Autostart Helpers
-// ============================================================================
 
 fn settings_path() -> PathBuf {
     dirs::config_dir()
@@ -395,12 +351,6 @@ fn sync_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-// ============================================================================
-// Filename, Atomic Save & PNG Encoding
-// ============================================================================
-
-/// Validate a filename template and format it with local time.
-/// Always ensures the filename ends with `.png` and contains no path separators.
 pub fn format_filename(template: &str, now: &chrono::DateTime<Local>) -> Result<String, String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
@@ -419,7 +369,6 @@ pub fn format_filename(template: &str, now: &chrono::DateTime<Local>) -> Result<
     Ok(name)
 }
 
-/// Resolve a non-colliding file path by appending `_1`, `_2`, ... before `.png`.
 pub fn resolve_non_colliding_path(dir: &Path, filename: &str) -> PathBuf {
     let candidate = dir.join(filename);
     if !candidate.exists() {
@@ -439,7 +388,6 @@ pub fn resolve_non_colliding_path(dir: &Path, filename: &str) -> PathBuf {
     }
 }
 
-/// Write bytes atomically by writing to a temporary file in the same directory then renaming.
 fn atomic_write(target: &Path, data: &[u8]) -> Result<(), String> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory: {e}"))?;
@@ -463,7 +411,6 @@ fn atomic_write(target: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Encode an RGBA pixel buffer into PNG bytes.
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let pixels = (width as u64).saturating_mul(height as u64);
     if pixels == 0 {
@@ -488,10 +435,6 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
     Ok(out)
 }
-
-// ============================================================================
-// Screen Capture Backend
-// ============================================================================
 
 fn capture_full_screen() -> Result<CaptureResult, String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
@@ -560,10 +503,6 @@ fn capture_region(rect: SelectionRect) -> Result<CaptureResult, String> {
     })
 }
 
-// ============================================================================
-// Clipboard Integration (GTK4 image/png)
-// ============================================================================
-
 fn copy_png_to_clipboard(widget: &impl IsA<gtk4::Widget>, png_bytes: &[u8]) -> Result<(), String> {
     let display = widget.display();
     let clipboard = display.clipboard();
@@ -574,14 +513,9 @@ fn copy_png_to_clipboard(widget: &impl IsA<gtk4::Widget>, png_bytes: &[u8]) -> R
         .map_err(|e| format!("Clipboard failed: {e}"))
 }
 
-// ============================================================================
-// X11 Global Shortcut Backend (Ctrl+S via XGrabKey)
-// ============================================================================
-
-/// Modifier mask combinations to grab so Ctrl+S fires regardless of CapsLock/NumLock.
-const GRAB_MOD_BASE: u32 = 1 << 2; // ControlMask
-const GRAB_MOD_CAPS: u32 = 1 << 1; // LockMask
-const GRAB_MOD_NUM: u32 = 1 << 4; // Mod2Mask
+const GRAB_MOD_BASE: u32 = 1 << 2;
+const GRAB_MOD_CAPS: u32 = 1 << 1;
+const GRAB_MOD_NUM: u32 = 1 << 4;
 
 fn grab_modifier_variants() -> [u32; 4] {
     [
@@ -592,12 +526,10 @@ fn grab_modifier_variants() -> [u32; 4] {
     ]
 }
 
-/// Returns true if CLI arguments contain `--capture`.
 fn parse_capture_flag<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
     args.iter().any(|a| a.as_ref() == "--capture")
 }
 
-/// Active global hotkey registration handle. Unregisters and joins the event thread on drop.
 struct GlobalHotkeyGuard {
     stop_flag: Arc<AtomicBool>,
     root_window: u64,
@@ -654,6 +586,8 @@ mod x11_hotkey {
     const BAD_ACCESS: c_uchar = 10;
     const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
     const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+    const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+    const SOURCE_PAGER: c_long = 2;
 
     #[repr(C)]
     struct Display {
@@ -763,6 +697,36 @@ mod x11_hotkey {
             GRAB_ERROR_SEEN.store(true, Ordering::SeqCst);
         }
         0
+    }
+
+    pub fn activate_window(window: c_ulong) {
+        unsafe {
+            let dpy = XOpenDisplay(std::ptr::null());
+            if dpy.is_null() {
+                return;
+            }
+            let name = CString::new("_NET_ACTIVE_WINDOW").unwrap_or_default();
+            let mut ev = XEvent { pad: [0; 24] };
+            ev.xclient = XClientMessageEvent {
+                type_: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: dpy,
+                window,
+                message_type: XInternAtom(dpy, name.as_ptr(), 0),
+                format: 32,
+                data: [SOURCE_PAGER, 0, 0, 0, 0],
+            };
+            XSendEvent(
+                dpy,
+                XDefaultRootWindow(dpy),
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut ev,
+            );
+            XFlush(dpy);
+            XCloseDisplay(dpy);
+        }
     }
 
     pub fn send_stop_event(root_window: u64, stop_atom: u64) {
@@ -911,10 +875,6 @@ mod x11_hotkey {
     }
 }
 
-// ============================================================================
-// Shortcut Status Detection
-// ============================================================================
-
 fn detect_shortcut_status(session: SessionType) -> ShortcutStatus {
     match session {
         SessionType::X11 => ShortcutStatus::WindowFocusedOnly {
@@ -936,9 +896,27 @@ fn detect_shortcut_status(session: SessionType) -> ShortcutStatus {
     }
 }
 
-// ============================================================================
-// UI Helpers
-// ============================================================================
+#[cfg(target_os = "linux")]
+fn force_focus(window: &impl IsA<Window>) {
+    #[link(name = "gtk-4")]
+    extern "C" {
+        fn gdk_x11_surface_get_xid(surface: *mut std::ffi::c_void) -> std::ffi::c_ulong;
+    }
+
+    let window = window.upcast_ref::<Window>().clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        if window.is_visible() && surface.type_().name().starts_with("GdkX11") {
+            let xid = unsafe { gdk_x11_surface_get_xid(surface.as_ptr().cast()) };
+            x11_hotkey::activate_window(xid);
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn force_focus(_window: &impl IsA<Window>) {}
 
 fn set_status(state: &Rc<RefCell<AppState>>, message: impl Into<String>) {
     let msg = message.into();
@@ -993,7 +971,6 @@ fn on_capture_complete(app: &Application, state: &Rc<RefCell<AppState>>, result:
     let dims = format!("{} × {} px", result.width, result.height);
     let mode_label = result.mode.label();
 
-    // Replace previous capture so old full-resolution buffer is dropped immediately.
     state.borrow_mut().last_capture = Some(result.clone());
     update_copy_last_sensitivity(state);
 
@@ -1028,25 +1005,6 @@ fn save_capture_to_disk(
     Ok(target)
 }
 
-// ============================================================================
-// Desktop Frame Backdrop
-// ============================================================================
-//
-// Why the overlay paints a grabbed desktop frame instead of relying on window
-// opacity:
-//
-// A GTK4 toplevel only shows the live desktop through itself when the GDK
-// surface really has per-pixel alpha *and* the X11 compositor blends ARGB
-// windows. On plain X11 sessions (no compositor, or a compositor that does not
-// pick the ARGB visual for this window) a translucent window is composited as an
-// opaque one, so the user sees a solid rectangle instead of the desktop.
-//
-// Snapix therefore grabs the desktop *before* mapping the overlay, paints that
-// still frame as the canvas backdrop, and crops the final PNG out of the very
-// same frame. That keeps the desktop visible on every X11/Wayland/compositor
-// combination and makes it impossible for the overlay to appear in the shot.
-
-/// A full-monitor desktop grab in RGBA8, row-major, `width * height * 4` bytes.
 #[derive(Debug)]
 pub struct DesktopFrame {
     pub width: u32,
@@ -1075,8 +1033,6 @@ impl DesktopFrame {
     }
 }
 
-/// Everything the overlay needs from the pre-captured desktop: the cairo surface
-/// used as backdrop and the raw frame used to crop the final PNG.
 struct FrozenDesktop {
     surface: Option<ImageSurface>,
     frame: Option<DesktopFrame>,
@@ -1101,7 +1057,6 @@ impl FrozenDesktop {
 type BackdropCell = Rc<RefCell<Option<ImageSurface>>>;
 type FrameCell = Rc<RefCell<Option<DesktopFrame>>>;
 
-/// Logical monitor geometry, used to match a GDK monitor against an xcap monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MonitorGeom {
     pub x: i32,
@@ -1111,11 +1066,6 @@ pub struct MonitorGeom {
     pub primary: bool,
 }
 
-/// Pick the monitor that best matches `target`.
-///
-/// GDK reports logical coordinates (already divided by the display scale factor)
-/// while xcap reports physical pixels, so monitors are compared through the
-/// implied scale instead of assuming a 1:1 pixel mapping.
 pub fn pick_monitor_index(monitors: &[MonitorGeom], target: Option<MonitorGeom>) -> Option<usize> {
     if monitors.is_empty() {
         return None;
@@ -1145,8 +1095,6 @@ pub fn pick_monitor_index(monitors: &[MonitorGeom], target: Option<MonitorGeom>)
         .or(Some(0))
 }
 
-/// Grab the desktop of the monitor matching `target`, falling back to the primary
-/// monitor when the target cannot be resolved.
 fn capture_desktop_frame(target: Option<MonitorGeom>) -> Result<DesktopFrame, String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
     let geometries: Vec<MonitorGeom> = monitors
@@ -1167,10 +1115,6 @@ fn capture_desktop_frame(target: Option<MonitorGeom>) -> Result<DesktopFrame, St
     DesktopFrame::new(image.width(), image.height(), image.into_raw())
 }
 
-/// Resolve the monitor a Snapix window currently lives on.
-///
-/// This has to run while the window is still mapped: hiding a window unrealizes
-/// its GDK surface, which is what the monitor lookup is based on.
 fn monitor_target_for_window(
     window: Option<&ApplicationWindow>,
 ) -> Option<(gdk4::Monitor, MonitorGeom)> {
@@ -1188,11 +1132,6 @@ fn monitor_target_for_window(
     Some((monitor, target))
 }
 
-/// Convert an RGBA frame into a cairo surface usable as the overlay backdrop.
-///
-/// cairo's 24-bit RGB format is stored as native-endian `0x00RRGGBB` (BGR byte
-/// order on little-endian machines), so red and blue are swapped while copying
-/// and the padding byte of each pixel is left untouched.
 pub fn desktop_frame_to_surface(frame: &DesktopFrame) -> Result<ImageSurface, String> {
     let width = i32::try_from(frame.width).map_err(|_| "Frame too wide.".to_string())?;
     let height = i32::try_from(frame.height).map_err(|_| "Frame too tall.".to_string())?;
@@ -1223,11 +1162,6 @@ pub fn desktop_frame_to_surface(frame: &DesktopFrame) -> Result<ImageSurface, St
     Ok(surface)
 }
 
-// ============================================================================
-// Selection Canvas Rendering
-// ============================================================================
-
-/// Paint the desktop backdrop scaled onto the whole canvas.
 fn paint_backdrop(cr: &cairo::Context, backdrop: Option<&ImageSurface>, width: f64, height: f64) {
     if let Some(surface) = backdrop {
         let source_width = f64::from(surface.width());
@@ -1251,7 +1185,6 @@ fn paint_backdrop(cr: &cairo::Context, backdrop: Option<&ImageSurface>, width: f
     let _ = cr.fill();
 }
 
-/// Draw a small dark pill with `text` at (`x`, `y`) and return its size.
 fn paint_label_pill(cr: &cairo::Context, text: &str, x: f64, y: f64) -> (f64, f64) {
     cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
     cr.set_font_size(SELECTION_LABEL_FONT_SIZE);
@@ -1275,7 +1208,6 @@ fn paint_label_pill(cr: &cairo::Context, text: &str, x: f64, y: f64) -> (f64, f6
     (width, height)
 }
 
-/// Draw the selection border: a dark outline for contrast plus the accent line.
 fn paint_selection_border(cr: &cairo::Context, rect: SelectionRect) {
     let (x, y) = (f64::from(rect.x), f64::from(rect.y));
     let (width, height) = (f64::from(rect.width), f64::from(rect.height));
@@ -1292,7 +1224,6 @@ fn paint_selection_border(cr: &cairo::Context, rect: SelectionRect) {
     let _ = cr.stroke();
 }
 
-/// Draw the live `width × height` readout next to the selection.
 fn paint_dimension_label(
     cr: &cairo::Context,
     rect: SelectionRect,
@@ -1323,7 +1254,6 @@ fn paint_dimension_label(
     paint_label_pill(cr, &text, x, y);
 }
 
-/// Draw the "drag to select" hint shown before a drag starts.
 fn paint_hint(cr: &cairo::Context, canvas_width: f64) {
     const HINT: &str = "Drag to select an area - Esc to cancel";
     cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Bold);
@@ -1336,8 +1266,6 @@ fn paint_hint(cr: &cairo::Context, canvas_width: f64) {
     paint_label_pill(cr, HINT, x, 28.0);
 }
 
-/// Render the whole selection canvas: desktop backdrop, dimmed surroundings, a
-/// perfectly clear selection window, its border and the live pixel dimensions.
 pub fn paint_selection_canvas(
     cr: &cairo::Context,
     backdrop: Option<&ImageSurface>,
@@ -1357,8 +1285,6 @@ pub fn paint_selection_canvas(
         return;
     };
 
-    // Dim everything, then repaint the untouched backdrop inside the selection so
-    // the region under inspection stays crisp and fully visible.
     cr.set_source_rgba(0.0, 0.0, 0.0, SELECTION_DIM_ALPHA);
     cr.rectangle(0.0, 0.0, canvas_width, canvas_height);
     let _ = cr.fill();
@@ -1375,11 +1301,6 @@ pub fn paint_selection_canvas(
     paint_dimension_label(cr, rect, canvas_width, canvas_height);
 }
 
-/// Crop the selection out of a pre-captured desktop frame.
-///
-/// `canvas_width`/`canvas_height` are the logical size of the overlay the user
-/// dragged on while the frame holds physical pixels, so the ratio between the two
-/// is exactly the display scale factor.
 pub fn capture_region_from_frame(
     frame: &DesktopFrame,
     rect: SelectionRect,
@@ -1395,7 +1316,6 @@ pub fn capture_region_from_frame(
 
     let scale_x = f64::from(frame.width) / canvas_width;
     let scale_y = f64::from(frame.height) / canvas_height;
-    // Move the logical selection into frame pixels, then keep it inside the frame.
     let scaled = rect.scaled(scale_x, scale_y);
     let crop = scaled.clamped_to(frame.width as i32, frame.height as i32);
 
@@ -1426,22 +1346,15 @@ pub fn capture_region_from_frame(
     })
 }
 
-// ============================================================================
-// Area Selection Overlay Window
-// ============================================================================
-
 type DragCoordinates = (f64, f64, f64, f64);
 type DragState = Rc<RefCell<Option<DragCoordinates>>>;
-/// Snapix windows hidden while the desktop frame is grabbed.
 type RestoreState = Rc<RefCell<Option<Vec<Window>>>>;
 
-/// Convert the raw drag coordinates into a normalized selection rectangle.
 fn selection_from_drag(coords: Option<DragCoordinates>) -> Option<SelectionRect> {
     let (sx, sy, cx, cy) = coords?;
     Some(SelectionRect::from_points(sx, sy, cx, cy))
 }
 
-/// Hide Snapix's own windows so they cannot become part of the desktop frame.
 fn hide_snapix_windows(state: &Rc<RefCell<AppState>>) -> Vec<Window> {
     let candidates = {
         let s = state.borrow();
@@ -1464,7 +1377,6 @@ fn hide_snapix_windows(state: &Rc<RefCell<AppState>>) -> Vec<Window> {
     hidden
 }
 
-/// Restore the windows hidden by [`hide_snapix_windows`]; safe to call twice.
 fn restore_snapix_windows(restore: &RestoreState) {
     let windows = restore.borrow_mut().take();
     if let Some(windows) = windows {
@@ -1474,7 +1386,6 @@ fn restore_snapix_windows(restore: &RestoreState) {
     }
 }
 
-/// Run a capture job off the GTK main thread and report the result back on it.
 fn run_capture_job<F>(app: &Application, state: &Rc<RefCell<AppState>>, job: F)
 where
     F: FnOnce() -> Result<CaptureResult, String> + Send + 'static,
@@ -1506,10 +1417,7 @@ where
     );
 }
 
-/// Start an area selection: hide Snapix, grab the desktop, then map the overlay.
 fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>) {
-    // Resolve the monitor *before* hiding windows, because hiding unrealizes the
-    // GDK surface the monitor lookup is based on.
     let target = {
         let main_window = state.borrow().main_window.clone();
         monitor_target_for_window(main_window.as_ref())
@@ -1538,11 +1446,11 @@ fn show_area_selection_overlay(app: &Application, state: &Rc<RefCell<AppState>>)
             };
             let overlay = build_selection_overlay(&app_cl, &state_cl, monitor, desktop, restore);
             overlay.present();
+            force_focus(&overlay);
         },
     );
 }
 
-/// Build the fullscreen selection overlay for one monitor.
 fn build_selection_overlay(
     app: &Application,
     state: &Rc<RefCell<AppState>>,
@@ -1575,9 +1483,6 @@ fn build_selection_overlay(
         let drag_state = Rc::clone(&drag_state);
         let backdrop_cell = Rc::clone(&backdrop_cell);
         drawing_area.set_draw_func(move |_area, cr, width, height| {
-            // Copy the drag coordinates out of the borrow before painting: holding
-            // the `Ref` across the paint call keeps the cell borrowed and would
-            // make any later `borrow_mut()` panic.
             let current = *drag_state.borrow();
             let selection = selection_from_drag(current);
             paint_selection_canvas(
@@ -1603,8 +1508,6 @@ fn build_selection_overlay(
         let drag_state = Rc::clone(&drag_state);
         let da = drawing_area.clone();
         drag.connect_drag_update(move |_g, ox, oy| {
-            // Copy the start point out of the immutable borrow first so the mutable
-            // borrow below does not overlap it (see the RefCell fixes in PR #2).
             let current = *drag_state.borrow();
             if let Some((sx, sy, _, _)) = current {
                 *drag_state.borrow_mut() = Some((sx, sy, sx + ox, sy + oy));
@@ -1622,8 +1525,6 @@ fn build_selection_overlay(
         let da = drawing_area.clone();
         drag.connect_drag_end(move |_g, ox, oy| {
             let coords = drag_state.borrow_mut().take();
-            // Read the canvas size before closing: unmapping the overlay may clear
-            // the widget allocation.
             let canvas = (f64::from(da.width()), f64::from(da.height()));
             overlay_cl.close();
             restore_snapix_windows(&restore_cl);
@@ -1637,8 +1538,6 @@ fn build_selection_overlay(
                 return;
             }
 
-            // Move the frozen frame out of the cell before the job runs so the
-            // capture never holds a `RefCell` borrow across a UI callback.
             let frozen = frame_cell.borrow_mut().take();
             if let Some(frame) = frozen {
                 set_status(&state_cl, "Capturing area selection...");
@@ -1646,8 +1545,6 @@ fn build_selection_overlay(
                     capture_region_from_frame(&frame, rect, canvas.0, canvas.1)
                 });
             } else {
-                // No frozen frame was available: the overlay is already hidden, so
-                // fall back to the live screen grab used by earlier versions.
                 let app_inner = app_cl.clone();
                 let state_inner = Rc::clone(&state_cl);
                 glib::timeout_add_local_once(std::time::Duration::from_millis(160), move || {
@@ -1681,8 +1578,6 @@ fn build_selection_overlay(
     }
     overlay.add_controller(key_ctrl);
 
-    // Safety net: never leave the main window hidden if the overlay is torn down
-    // by anything other than drag-end or Escape.
     {
         let restore_cl = Rc::clone(&restore);
         overlay.connect_close_request(move |_| {
@@ -1694,10 +1589,6 @@ fn build_selection_overlay(
     overlay.set_child(Some(&drawing_area));
     overlay
 }
-
-// ============================================================================
-// Preview Window
-// ============================================================================
 
 fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     let capture = match state.borrow().last_capture.clone() {
@@ -1755,10 +1646,6 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         let state_cl = Rc::clone(state);
         let win_cl = win.clone();
         copy_btn.connect_clicked(move |_| {
-            // Extract the PNG bytes out of the immutable borrow before mutating state
-            // via `set_status`. Previously `if let Some(ref c) = state_cl.borrow()...`
-            // kept the immutable Ref alive while `set_status` performed `borrow_mut()`,
-            // causing a "RefCell already borrowed" panic.
             let bytes = state_cl
                 .borrow()
                 .last_capture
@@ -1810,11 +1697,8 @@ fn show_preview_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 
     state.borrow_mut().preview_window = Some(win.clone());
     win.present();
+    force_focus(&win);
 }
-
-// ============================================================================
-// Settings Window
-// ============================================================================
 
 fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     let existing = state.borrow().settings_window.clone();
@@ -1839,7 +1723,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 
     let current = state.borrow().settings.clone();
 
-    // Save directory
     let dir_label = Label::new(Some("Save Directory"));
     dir_label.set_halign(Align::Start);
     let dir_entry = Entry::new();
@@ -1847,7 +1730,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     vbox.append(&dir_label);
     vbox.append(&dir_entry);
 
-    // Filename template
     let tpl_label = Label::new(Some("Filename Template (strftime)"));
     tpl_label.set_halign(Align::Start);
     let tpl_entry = Entry::new();
@@ -1855,12 +1737,10 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     vbox.append(&tpl_label);
     vbox.append(&tpl_entry);
 
-    // Auto-copy
     let auto_copy_chk = CheckButton::with_label("Auto-copy PNG to clipboard after capture");
     auto_copy_chk.set_active(current.auto_copy);
     vbox.append(&auto_copy_chk);
 
-    // Autostart
     let autostart_chk =
         CheckButton::with_label("Start Snapix automatically at login (XDG autostart)");
     autostart_chk.set_active(current.autostart);
@@ -1868,7 +1748,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 
     vbox.append(&Separator::new(Orientation::Horizontal));
 
-    // Shortcut & session info
     let (session_lbl, shortcut_summary, shortcut_detail) = {
         let s = state.borrow();
         (
@@ -1913,7 +1792,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
 
     vbox.append(&Separator::new(Orientation::Horizontal));
 
-    // Performance snapshot (on demand)
     let perf = PerformanceSnapshot::read_current();
     let perf_label = Label::new(Some(&format!(
         "Snapix process memory (RSS): {:.2} MiB  (Virtual: {:.2} MiB)",
@@ -1937,7 +1815,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     }
     vbox.append(&refresh_perf_btn);
 
-    // Save / Close buttons
     let btn_row = GtkBox::new(Orientation::Horizontal, 8);
     btn_row.set_halign(Align::End);
 
@@ -1972,8 +1849,6 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
             if let Some(lbl) = status_label {
                 lbl.set_text(&msg);
             }
-            // The close-request callback clears `settings_window` through the same
-            // `RefCell`, so the mutable borrow must be released before closing.
             win_cl.close();
         });
     }
@@ -1999,22 +1874,11 @@ fn show_settings_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     win.present();
 }
 
-// ============================================================================
-// Application Icon
-// ============================================================================
-
-/// Decode the compiled-in brand icon into a texture.
-///
-/// Reading the PNG from the binary (instead of `assets/snapix-icon.png`) means the
-/// icon shows up no matter where Snapix is started from: a relative path resolved
-/// against the working directory was the reason the brand image used to fall back
-/// to a missing-icon placeholder.
 fn app_icon_texture() -> Option<gdk4::Texture> {
     let bytes = glib::Bytes::from_static(APP_ICON_PNG);
     gdk4::Texture::from_bytes(&bytes).ok()
 }
 
-/// Build the branded image shown in the main window header row.
 fn brand_icon_image() -> Image {
     let image = match app_icon_texture() {
         Some(texture) => Image::from_paintable(Some(&texture)),
@@ -2024,15 +1888,9 @@ fn brand_icon_image() -> Image {
     image
 }
 
-/// Point a window at the installed icon theme entry so title bars, Cinnamon's
-/// taskbar and the window switcher can resolve `com.justmearlandolol.snapix`.
 fn apply_window_icon(window: &impl IsA<Window>) {
     window.set_icon_name(Some(APP_ICON_NAME));
 }
-
-// ============================================================================
-// Main Window
-// ============================================================================
 
 fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     let header = HeaderBar::new();
@@ -2055,7 +1913,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     vbox.set_margin_start(16);
     vbox.set_margin_end(16);
 
-    // Branding row
     let brand_row = GtkBox::new(Orientation::Horizontal, 10);
     brand_row.set_halign(Align::Center);
     brand_row.append(&brand_icon_image());
@@ -2064,7 +1921,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     brand_row.append(&name_lbl);
     vbox.append(&brand_row);
 
-    // Exactly two capture mode options
     let mode_row = GtkBox::new(Orientation::Horizontal, 6);
     mode_row.set_homogeneous(true);
     mode_row.add_css_class("linked");
@@ -2099,7 +1955,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     mode_row.append(&full_btn);
     vbox.append(&mode_row);
 
-    // Primary Capture button
     let capture_btn = Button::with_label("Capture Now");
     capture_btn.add_css_class("suggested-action");
     {
@@ -2111,17 +1966,12 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     }
     vbox.append(&capture_btn);
 
-    // Secondary actions
     let copy_last_btn = Button::with_label("Copy Last Screenshot");
     copy_last_btn.set_sensitive(false);
     {
         let state_cl = Rc::clone(state);
         let win_cl = win.clone();
         copy_last_btn.connect_clicked(move |_| {
-            // Extract the PNG bytes out of the immutable borrow before mutating state
-            // via `set_status`. Previously `if let Some(ref c) = state_cl.borrow()...`
-            // kept the immutable Ref alive while `set_status` performed `borrow_mut()`,
-            // causing a "RefCell already borrowed" panic.
             let bytes = state_cl
                 .borrow()
                 .last_capture
@@ -2173,7 +2023,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     status_label.set_wrap(true);
     vbox.append(&status_label);
 
-    // Window-focused Ctrl+S handler
     let key_ctrl = EventControllerKey::new();
     {
         let app_cl = app.clone();
@@ -2190,7 +2039,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     }
     win.add_controller(key_ctrl);
 
-    // Hide on close so the background process remains active
     {
         let win_cl = win.clone();
         win.connect_close_request(move |_| {
@@ -2213,10 +2061,6 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
     update_mode_buttons(state);
     win.present();
 }
-
-// ============================================================================
-// Entry Point
-// ============================================================================
 
 thread_local! {
     static UI_CONTEXT: RefCell<Option<(Application, Rc<RefCell<AppState>>)>> =
@@ -2259,20 +2103,14 @@ fn main() {
         let hold_cl = Rc::clone(&hold_guard);
         let hotkey_cl = Rc::clone(&hotkey_guard);
         app.connect_startup(move |app| {
-            // Register the application icon for every window (X11 title bars, taskbar,
-            // window switcher). The theme lookup uses the installed `hicolor` entry,
-            // while the in-app brand image is compiled into the binary.
             Window::set_default_icon_name(APP_ICON_NAME);
 
-            // Keep the process alive when all windows are hidden (background mode).
             *hold_cl.borrow_mut() = Some(app.hold());
 
             UI_CONTEXT.with(|ctx| {
                 *ctx.borrow_mut() = Some((app.clone(), Rc::clone(&state_cl)));
             });
 
-            // Register global Ctrl+S shortcut once on X11. Do not silently claim global
-            // support if registration fails (e.g., BadAccess conflict or Wayland).
             if state_cl.borrow().session == SessionType::X11 && hotkey_cl.borrow().is_none() {
                 match GlobalHotkeyGuard::register_x11_ctrl_s(|| {
                     glib::idle_add(|| {
@@ -2309,20 +2147,16 @@ fn main() {
             let args = cmd_line.arguments();
             let capture_requested = parse_capture_flag(&args);
 
-            // Clone the window handle and release the immutable borrow before building
-            // or presenting UI. In edition 2021, an `if let` scrutinee borrow can remain
-            // alive through the `else` branch, whose window setup takes `borrow_mut()`.
             let main_window = state_cl.borrow().main_window.clone();
             if let Some(win) = main_window {
-                win.present();
+                if !capture_requested {
+                    win.present();
+                }
             } else {
                 build_main_window(app, &state_cl);
             }
 
             if capture_requested {
-                // Give the main window a moment to be mapped: the first capture resolves
-                // its monitor from the window surface, and the frozen desktop frame must
-                // not contain a half-drawn Snapix window.
                 let app_cl = app.clone();
                 let state_cl2 = Rc::clone(&state_cl);
                 glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
@@ -2349,10 +2183,6 @@ fn main() {
 
     app.run();
 }
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -2446,9 +2276,6 @@ mod tests {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
     }
 
-    // The old `if let` pattern keeps the immutable `Ref` alive while the callback
-    // takes a mutable borrow. Copying the coordinates first releases it before the
-    // mutable borrow, matching the drag-update callback fix.
     #[test]
     fn test_area_selection_drag_update_no_nested_borrow_panic() {
         let drag_state: DragState = Rc::new(RefCell::new(Some((0.0, 0.0, 0.0, 0.0))));
@@ -2469,9 +2296,6 @@ mod tests {
         assert_eq!(*drag_state.borrow(), Some((0.0, 0.0, 10.0, 10.0)));
     }
 
-    // The copy handlers previously held `state.borrow()` through `ref c` while
-    // `set_status` called `borrow_mut()`. Extracting the bytes first releases the
-    // immutable borrow before any status update.
     #[test]
     fn test_copy_last_capture_no_nested_borrow_panic() {
         struct Capture {
@@ -2509,9 +2333,6 @@ mod tests {
         assert!(state.borrow().last_capture.is_none());
     }
 
-    // On first activation, `main_window` is `None`. The old `if let ... else`
-    // scrutinee borrow remained alive in the `else` branch on edition 2021, while
-    // window construction took `borrow_mut()` at the reported panic location.
     #[test]
     fn test_main_window_activation_releases_borrow_before_build() {
         struct State {
@@ -2537,12 +2358,6 @@ mod tests {
         assert_eq!(state.borrow().main_window, Some(1));
     }
 
-    // ------------------------------------------------------------------
-    // Selection overlay rendering / frozen-frame crop regressions
-    // ------------------------------------------------------------------
-
-    /// Read one pixel from a 24-bit cairo surface as `(r, g, b)`.
-    /// cairo stores `0x00RRGGBB` little-endian, i.e. the bytes are B, G, R, pad.
     fn rgb_at(surface: &mut ImageSurface, x: i32, y: i32) -> (u8, u8, u8) {
         let stride = usize::try_from(surface.stride()).unwrap();
         let data = surface.data().expect("surface data");
@@ -2584,8 +2399,6 @@ mod tests {
         assert_eq!(rgb_at(&mut surface, 1, 0), (200, 150, 100));
     }
 
-    // Before a drag starts the canvas must show the untouched desktop: no dim
-    // layer and certainly no solid replacement colour.
     #[test]
     fn test_paint_selection_canvas_keeps_desktop_visible_before_drag() {
         let frame = solid_frame(20, 20, [200, 100, 50, 255]);
@@ -2599,7 +2412,6 @@ mod tests {
         assert_eq!(rgb_at(&mut canvas, 10, 5), (200, 100, 50));
     }
 
-    // While dragging: surroundings are dimmed and the selection stays pixel-clear.
     #[test]
     fn test_paint_selection_canvas_dims_outside_and_clears_selection() {
         let frame = solid_frame(20, 20, [200, 100, 50, 255]);
@@ -2711,8 +2523,6 @@ mod tests {
         assert_eq!(pixels.get_pixel(9, 7).0, [13, 13, 0, 255]);
     }
 
-    // The overlay canvas is measured in logical pixels while the frozen frame is
-    // physical, so a 2x display must double the crop exactly once.
     #[test]
     fn test_capture_region_from_frame_applies_display_scale() {
         let frame = frame_with_coordinates(32, 32);
@@ -2793,8 +2603,6 @@ mod tests {
                 primary: false,
             },
         ];
-        // GDK reports logical geometry: the second monitor starts at x=1440 on a
-        // 2x display, while xcap reports its physical origin of 2880.
         let second = MonitorGeom {
             x: 1440,
             y: 0,
@@ -2844,10 +2652,6 @@ mod tests {
         assert_eq!(pick_monitor_index(&monitors, Some(unrelated)), Some(1));
     }
 
-    // ------------------------------------------------------------------
-    // Application icon regressions
-    // ------------------------------------------------------------------
-
     #[test]
     fn test_embedded_app_icon_is_valid_png() {
         let decoded = image::load_from_memory(APP_ICON_PNG).expect("embedded icon");
@@ -2875,7 +2679,6 @@ mod tests {
 
     #[test]
     fn test_desktop_entry_matches_application_id() {
-        // Launcher shipped inside the release archive.
         const DESKTOP_ENTRY_FILE: &str = "com.justmearlandolol.snapix.desktop";
         assert_eq!(DESKTOP_ENTRY_FILE, format!("{APP_ID}.desktop"));
         let entry = include_str!("../packaging/com.justmearlandolol.snapix.desktop");
