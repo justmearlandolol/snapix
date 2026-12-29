@@ -101,12 +101,12 @@ impl ShortcutStatus {
     fn summary(&self) -> String {
         match self {
             ShortcutStatus::GlobalActive { backend, .. } => {
-                format!("Ctrl+S — Global active ({backend})")
+                format!("Alt+X — Global active ({backend})")
             }
             ShortcutStatus::WindowFocusedOnly { .. } => {
-                "Ctrl+S — Window-focused only (configure Cinnamon shortcut for global)".to_string()
+                "Alt+X — Window-focused only (configure Cinnamon shortcut for global)".to_string()
             }
-            ShortcutStatus::Unavailable { .. } => "Ctrl+S — Unavailable".to_string(),
+            ShortcutStatus::Unavailable { .. } => "Alt+X — Unavailable".to_string(),
         }
     }
 
@@ -513,7 +513,7 @@ fn copy_png_to_clipboard(widget: &impl IsA<gtk4::Widget>, png_bytes: &[u8]) -> R
         .map_err(|e| format!("Clipboard failed: {e}"))
 }
 
-const GRAB_MOD_BASE: u32 = 1 << 2;
+const GRAB_MOD_BASE: u32 = 1 << 3;
 const GRAB_MOD_CAPS: u32 = 1 << 1;
 const GRAB_MOD_NUM: u32 = 1 << 4;
 
@@ -539,15 +539,15 @@ struct GlobalHotkeyGuard {
 
 impl GlobalHotkeyGuard {
     #[cfg(target_os = "linux")]
-    fn register_x11_ctrl_s<F>(on_trigger: F) -> Result<Self, String>
+    fn register_x11_hotkey<F>(on_trigger: F) -> Result<Self, String>
     where
         F: Fn() + Send + 'static,
     {
-        x11_hotkey::register_ctrl_s(on_trigger)
+        x11_hotkey::register_hotkey(on_trigger)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn register_x11_ctrl_s<F>(_on_trigger: F) -> Result<Self, String>
+    fn register_x11_hotkey<F>(_on_trigger: F) -> Result<Self, String>
     where
         F: Fn() + Send + 'static,
     {
@@ -582,7 +582,7 @@ mod x11_hotkey {
     const KEY_PRESS: c_int = 2;
     const CLIENT_MESSAGE: c_int = 33;
     const GRAB_MODE_ASYNC: c_int = 1;
-    const XK_S: c_ulong = 0x0073;
+    const XK_X: c_ulong = 0x0078;
     const BAD_ACCESS: c_uchar = 10;
     const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
     const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
@@ -761,7 +761,7 @@ mod x11_hotkey {
         }
     }
 
-    pub fn register_ctrl_s<F>(on_trigger: F) -> Result<GlobalHotkeyGuard, String>
+    pub fn register_hotkey<F>(on_trigger: F) -> Result<GlobalHotkeyGuard, String>
     where
         F: Fn() + Send + 'static,
     {
@@ -775,17 +775,17 @@ mod x11_hotkey {
                 let dpy = XOpenDisplay(std::ptr::null());
                 if dpy.is_null() {
                     let _ = init_tx.send(Err(
-                        "Could not open X11 display for global Ctrl+S shortcut.".to_string(),
+                        "Could not open X11 display for global Alt+X shortcut.".to_string(),
                     ));
                     return;
                 }
 
                 let root = XDefaultRootWindow(dpy);
-                let keycode = XKeysymToKeycode(dpy, XK_S);
+                let keycode = XKeysymToKeycode(dpy, XK_X);
                 if keycode == 0 {
                     XCloseDisplay(dpy);
                     let _ = init_tx.send(Err(
-                        "Could not map XK_S to an X11 keycode for global Ctrl+S.".to_string(),
+                        "Could not map XK_X to an X11 keycode for global Alt+X.".to_string(),
                     ));
                     return;
                 }
@@ -818,7 +818,7 @@ mod x11_hotkey {
                     XSync(dpy, 0);
                     XCloseDisplay(dpy);
                     let _ = init_tx.send(Err(
-                        "Ctrl+S is already grabbed by another application or desktop shortcut."
+                        "Alt+X is already grabbed by another application or desktop shortcut."
                             .to_string(),
                     ));
                     return;
@@ -878,9 +878,9 @@ mod x11_hotkey {
 fn detect_shortcut_status(session: SessionType) -> ShortcutStatus {
     match session {
         SessionType::X11 => ShortcutStatus::WindowFocusedOnly {
-            reason: "Ctrl+S works when a Snapix window is focused. For system-wide capture on \
+            reason: "Alt+X works when a Snapix window is focused. For system-wide capture on \
                      Linux Mint Cinnamon, open System Settings → Keyboard → Shortcuts → Custom \
-                     Shortcuts and bind Ctrl+S to `snapix --capture`."
+                     Shortcuts and bind Alt+X to `snapix --capture`."
                 .to_string(),
         },
         SessionType::Wayland => ShortcutStatus::Unavailable {
@@ -2028,8 +2028,8 @@ fn build_main_window(app: &Application, state: &Rc<RefCell<AppState>>) {
         let app_cl = app.clone();
         let state_cl = Rc::clone(state);
         key_ctrl.connect_key_pressed(move |_ctrl, key, _code, mods| {
-            let is_ctrl = mods.contains(gdk4::ModifierType::CONTROL_MASK);
-            if is_ctrl && (key == gdk4::Key::s || key == gdk4::Key::S) {
+            let is_alt = mods.contains(gdk4::ModifierType::ALT_MASK);
+            if is_alt && (key == gdk4::Key::x || key == gdk4::Key::X) {
                 trigger_capture(&app_cl, &state_cl);
                 glib::Propagation::Stop
             } else {
@@ -2112,7 +2112,7 @@ fn main() {
             });
 
             if state_cl.borrow().session == SessionType::X11 && hotkey_cl.borrow().is_none() {
-                match GlobalHotkeyGuard::register_x11_ctrl_s(|| {
+                match GlobalHotkeyGuard::register_x11_hotkey(|| {
                     glib::idle_add(|| {
                         UI_CONTEXT.with(|ctx| {
                             if let Some((app, state)) = ctx.borrow().as_ref() {
@@ -2126,7 +2126,7 @@ fn main() {
                         *hotkey_cl.borrow_mut() = Some(guard);
                         state_cl.borrow_mut().shortcut_status = ShortcutStatus::GlobalActive {
                             backend: "X11".to_string(),
-                            detail: "Ctrl+S is registered globally on X11 (XGrabKey). Works \
+                            detail: "Alt+X is registered globally on X11 (XGrabKey). Works \
                                      while Snapix is visible, minimized, or hidden in the \
                                      background."
                                 .to_string(),
@@ -2697,7 +2697,7 @@ mod tests {
             backend: "X11".to_string(),
             detail: "Global XGrabKey active".to_string(),
         };
-        assert_eq!(status.summary(), "Ctrl+S — Global active (X11)");
+        assert_eq!(status.summary(), "Alt+X — Global active (X11)");
         assert_eq!(status.detail(), "Global XGrabKey active");
     }
 
